@@ -10,6 +10,9 @@ import {
   ManagedSshKeyPortable,
   JumpServerConfig,
   HubRegistrySource,
+  ScheduledTask,
+  ReportTemplate,
+  EmailNotifyConfig,
 } from '../types';
 import type { AiProviderProfile } from './aiProviders';
 import {
@@ -25,6 +28,14 @@ import { getSavedAiSkills, saveAiSkills } from './aiSkills';
 import { getKbConfig, saveKbConfig, getSavedMcpServers, saveMcpServers } from './aiEcosystem';
 import { getSavedJumpServers, saveJumpServers } from './bastionStorage';
 import { getHubSources, saveHubSources } from './hubStorage';
+import {
+  getEmailNotifyConfig,
+  getReportTemplates,
+  getScheduledTasks,
+  saveCustomReportTemplates,
+  saveEmailNotifyConfig,
+  saveScheduledTasks,
+} from './scheduledTasks';
 import {
   exportManagedSshKeysPortable,
   exportTotpPortable,
@@ -43,6 +54,9 @@ export interface BackupData {
   managedKeys?: ManagedSshKeyPortable[];
   bastionProviders?: JumpServerConfig[];
   hubSources?: HubRegistrySource[];
+  scheduledTasks?: ScheduledTask[];
+  reportTemplates?: ReportTemplate[];
+  emailNotifyConfig?: EmailNotifyConfig;
   preferences?: PortablePreferences;
   aiConfig?: AiConfig;
   aiProviderProfiles?: Record<string, AiProviderProfile>;
@@ -140,6 +154,10 @@ export function collectCurrentBackupData(includeSecrets = false): BackupData {
     snippets = [];
   }
   const { aiConfig, aiProviderProfiles } = collectPortableAiConfig(includeSecrets);
+  const scheduledTasks = getScheduledTasks();
+  const customTemplates = getReportTemplates().filter((tp) => !tp.builtin);
+  const emailNotifyConfig = getEmailNotifyConfig(includeSecrets);
+  const hasEmailCfg = Boolean(emailNotifyConfig.smtpHost || emailNotifyConfig.enabled);
   return {
     sessions,
     groups,
@@ -149,6 +167,9 @@ export function collectCurrentBackupData(includeSecrets = false): BackupData {
     mcpServers,
     bastionProviders: getSavedJumpServers(),
     hubSources: getHubSources(),
+    scheduledTasks: scheduledTasks.length > 0 ? scheduledTasks : undefined,
+    reportTemplates: customTemplates.length > 0 ? customTemplates : undefined,
+    emailNotifyConfig: hasEmailCfg ? emailNotifyConfig : undefined,
     preferences: collectPortablePreferences(),
     aiConfig,
     aiProviderProfiles,
@@ -188,6 +209,9 @@ function sanitizeBackupForPlaintext(data: BackupData): BackupData {
     ...data,
     totpEntries: undefined,
     managedKeys: undefined,
+    emailNotifyConfig: data.emailNotifyConfig
+      ? { ...data.emailNotifyConfig, password: '' }
+      : undefined,
     aiConfig: data.aiConfig ? { ...data.aiConfig, apiKey: '' } : undefined,
     aiProviderProfiles: sanitizedProfiles,
   };
@@ -490,6 +514,40 @@ export function applyBackupData(
       backup.hubSources.forEach((h) => hMap.set(h.id, h));
       saveHubSources(Array.from(hMap.values()));
     }
+  }
+  if (Array.isArray(backup.scheduledTasks) && backup.scheduledTasks.length > 0) {
+    if (mode === 'overwrite') {
+      saveScheduledTasks(backup.scheduledTasks);
+    } else {
+      const tMap = new Map<string, ScheduledTask>();
+      getScheduledTasks().forEach((tk) => tMap.set(tk.id, tk));
+      backup.scheduledTasks.forEach((tk) => tMap.set(tk.id, tk));
+      saveScheduledTasks(Array.from(tMap.values()));
+    }
+  }
+  if (Array.isArray(backup.reportTemplates) && backup.reportTemplates.length > 0) {
+    if (mode === 'overwrite') {
+      saveCustomReportTemplates(backup.reportTemplates);
+    } else {
+      const tplMap = new Map<string, ReportTemplate>();
+      getReportTemplates()
+        .filter((tp) => !tp.builtin)
+        .forEach((tp) => tplMap.set(tp.id, tp));
+      backup.reportTemplates
+        .filter((tp) => !tp.builtin)
+        .forEach((tp) => tplMap.set(tp.id, tp));
+      saveCustomReportTemplates(Array.from(tplMap.values()));
+    }
+  }
+  if (backup.emailNotifyConfig && typeof backup.emailNotifyConfig === 'object') {
+    const curEmail = getEmailNotifyConfig(true);
+    saveEmailNotifyConfig({
+      ...curEmail,
+      ...backup.emailNotifyConfig,
+      password: backup.emailNotifyConfig.password
+        ? backup.emailNotifyConfig.password
+        : curEmail.password,
+    });
   }
   // Re-encrypt Vault-protected TOTP & Managed SSH Keys into this device's local Vault
   if (Array.isArray(backup.totpEntries) && backup.totpEntries.length > 0) {

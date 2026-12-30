@@ -1,7 +1,7 @@
 import { useState, useCallback, useMemo, useRef, useEffect, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
-import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, ExternalLaunchRequest } from './types';
+import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, ExternalLaunchRequest, ScheduledNotificationEvent, ScheduledRunRecord } from './types';
 import { useTauriEvent } from './hooks/useTauriEvent';
 import { Sidebar } from './components/Sidebar';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -84,6 +84,9 @@ const SnippetsModal = lazy(() =>
 const ToolboxModal = lazy(() =>
   import('./components/ToolboxModal').then((m) => ({ default: m.ToolboxModal }))
 );
+const ScheduledTasksModal = lazy(() =>
+  import('./components/ScheduledTasksModal').then((m) => ({ default: m.ScheduledTasksModal }))
+);
 const TotpVaultModal = lazy(() =>
   import('./components/TotpVaultModal').then((m) => ({ default: m.TotpVaultModal }))
 );
@@ -136,6 +139,7 @@ import {
   Download,
   Cloud,
   Wrench,
+  Clock,
   KeyRound,
   Shield,
   Store,
@@ -158,6 +162,13 @@ import {
   UpdateDownloadSnapshot,
 } from './utils/updater';
 import { getSavedJumpServers } from './utils/bastionStorage';
+import {
+  getEmailNotifyConfig,
+  getReportTemplates,
+  getScheduledTasks,
+  saveScheduledTasks,
+  SCHEDULER_UPDATED_EVENT,
+} from './utils/scheduledTasks';
 import {
   DEFAULT_LOCAL_SAVED_SESSION_ID,
   getSavedGroups,
@@ -362,6 +373,9 @@ export function App() {
   // Snippets & Built-in Ops Toolbox modal state
   const [isSnippetsOpen, setIsSnippetsOpen] = useState(false);
   const [isToolboxOpen, setIsToolboxOpen] = useState(false);
+  const [isScheduledTasksOpen, setIsScheduledTasksOpen] = useState(false);
+  const [scheduledTasksFocusId, setScheduledTasksFocusId] = useState<string | null>(null);
+  const [scheduledNotifToast, setScheduledNotifToast] = useState<ScheduledNotificationEvent | null>(null);
   const [toolboxActiveCount, setToolboxActiveCount] = useState(0);
   const [isTotpVaultOpen, setIsTotpVaultOpen] = useState(false);
   const [isBastionOpen, setIsBastionOpen] = useState(false);
@@ -435,12 +449,14 @@ export function App() {
     isImportOpen ||
     isCloudSyncOpen ||
     isToolboxOpen ||
+    isScheduledTasksOpen ||
     isTotpVaultOpen ||
     isBastionOpen ||
     isHubOpen ||
     isSessionManagerFullscreen ||
     sessionLogsState.isOpen ||
-    diffModalState.isOpen;
+    diffModalState.isOpen ||
+    mcpInboundApprovals.length > 0;
   const handleOpenSnippetsModal = useCallback(() => {
     setIsSnippetsOpen(true);
   }, []);
@@ -676,6 +692,7 @@ export function App() {
         user: req.user,
         port: req.port,
         forceNewTab: Boolean(req.force_new_tab),
+        allowGraphical: Boolean(req.allow_graphical),
       });
 
       if (matched.kind === 'error') {
@@ -912,24 +929,24 @@ export function App() {
         device_type: s.deviceType || null,
       });
 
-      const isCliSessionType = (t: string) =>
-        t === 'local' || t === 'ssh' || t === 'telnet' || t === 'serial';
+      const isMcpSessionType = (t: string) =>
+        t === 'local' || t === 'ssh' || t === 'telnet' || t === 'serial' || t === 'rdp' || t === 'vnc';
 
-      const openCliSessions = activeSessions.filter((s) => isCliSessionType(s.type));
-      const openSessionIds = openCliSessions.map((s) => s.id);
+      const openMcpSessions = activeSessions.filter((s) => isMcpSessionType(s.type));
+      const openSessionIds = openMcpSessions.map((s) => s.id);
       const openSavedIds = new Set(
-        openCliSessions
+        openMcpSessions
           .map((s) => s.savedId || s.id)
           .filter(Boolean)
       );
 
-      const unopenedSavedCliSessions = savedSessions.filter(
-        (s) => isCliSessionType(s.type) && !openSavedIds.has(s.id)
+      const unopenedSavedMcpSessions = savedSessions.filter(
+        (s) => isMcpSessionType(s.type) && !openSavedIds.has(s.id)
       );
 
       const mappedSessions = [
-        ...openCliSessions.map(mapToMcpSession),
-        ...unopenedSavedCliSessions.map(mapToMcpSession),
+        ...openMcpSessions.map(mapToMcpSession),
+        ...unopenedSavedMcpSessions.map(mapToMcpSession),
       ];
 
       invoke('sync_mcp_workspace_state', {
@@ -967,6 +984,41 @@ export function App() {
       window.removeEventListener('atermio_inbound_mcp_updated', syncWorkspace);
     };
   }, [activeSessions, savedSessions, activeSessionId]);
+
+  // Persist task runtime status updates emitted by Rust background scheduler
+  useTauriEvent<ScheduledRunRecord>(
+    'scheduled-task-run-completed',
+    (rec) => {
+      if (!rec?.taskId) return;
+      const cur = getScheduledTasks();
+      const updated = cur.map((tk) =>
+        tk.id === rec.taskId
+          ? {
+              ...tk,
+              lastRunAtMs: rec.finishedAtMs,
+              lastStatus: rec.status,
+              runCount: (tk.runCount || 0) + 1,
+              enabled: tk.schedule.kind === 'once' ? false : tk.enabled,
+            }
+          : tk
+      );
+      saveScheduledTasks(updated);
+    },
+    { scope: 'App' }
+  );
+
+  // Surface desktop notification banner inside Atermio for scheduled task alerts
+  useTauriEvent<ScheduledNotificationEvent>(
+    'scheduled-task-notification',
+    (evt) => {
+      if (!evt?.title) return;
+      setScheduledNotifToast(evt);
+      window.setTimeout(() => {
+        setScheduledNotifToast((prev) => (prev?.runId === evt.runId ? null : prev));
+      }, 9000);
+    },
+    { scope: 'App' }
+  );
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -1436,6 +1488,69 @@ export function App() {
   };
 
   const [aiConfig, setAiConfig] = useState<AiConfig>(() => loadAiConfigFromStorage());
+
+  // Sync Scheduled Tasks, Report Templates, Email SMTP config & AI runtime config to Rust SchedulerManager
+  useEffect(() => {
+    const syncScheduler = () => {
+      const mappedSessions = savedSessions.map((s) => ({
+        id: s.id,
+        name: s.name || s.host || s.id,
+        session_type: s.type,
+        host: s.host || null,
+        port: s.port || null,
+        user: s.user || null,
+        password: s.password || null,
+        key_path: s.keyPath || null,
+        managed_key_id: s.managedKeyId || null,
+        totp_entry_id: s.totpEntryId || null,
+        passphrase: s.passphrase || null,
+        jump_host: s.jumpHost || null,
+        ...buildJumpHostAuthPayload(s),
+        proxy_command: s.proxyCommand || null,
+        ...buildSshProxyPayload(s),
+        remote_command: s.remoteCommand || null,
+        serial_port: s.serialPort || null,
+        baud_rate: s.baudRate || null,
+        data_bits: s.dataBits || null,
+        stop_bits: s.stopBits || null,
+        parity: s.parity || null,
+        flow_control: s.flowControl || 'none',
+        ssh_algorithms: s.sshAlgorithms || 'legacy',
+        encoding: s.encoding || null,
+        x11_forwarding: Boolean(s.x11Forwarding),
+        device_type: s.deviceType || null,
+      }));
+      invoke('sync_scheduler_state', {
+        payload: {
+          tasks: getScheduledTasks(),
+          templates: getReportTemplates(),
+          emailConfig: getEmailNotifyConfig(true),
+          sessions: mappedSessions,
+          aiConfig: {
+            apiKey: aiConfig.apiKey || '',
+            baseUrl: aiConfig.baseUrl || '',
+            model: aiConfig.model || '',
+            provider: aiConfig.providerId || '',
+          },
+          privacyMasking: isPrivacyMaskingEnabled(),
+          language: lang,
+        },
+      }).catch(ignoreNonFatal('App'));
+    };
+
+    const timer = setTimeout(syncScheduler, 350);
+    window.addEventListener(SCHEDULER_UPDATED_EVENT, syncScheduler);
+    window.addEventListener('atermio_ai_config_updated', syncScheduler);
+    window.addEventListener('atermio_backup_imported', syncScheduler);
+    window.addEventListener('atermio_vault_hydrated', syncScheduler);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener(SCHEDULER_UPDATED_EVENT, syncScheduler);
+      window.removeEventListener('atermio_ai_config_updated', syncScheduler);
+      window.removeEventListener('atermio_backup_imported', syncScheduler);
+      window.removeEventListener('atermio_vault_hydrated', syncScheduler);
+    };
+  }, [savedSessions, aiConfig, lang]);
 
   const handleSaveAiConfig = (newConfig: AiConfig) => {
     const resolvedPid = resolveProviderId(newConfig);
@@ -2573,17 +2688,6 @@ export function App() {
                     </span>
                   )}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsHubOpen(true);
-                    setOpenMenu(null);
-                  }}
-                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
-                >
-                  <Store className="w-3.5 h-3.5 text-indigo-400" />
-                  <span>{t('hub_btn')}</span>
-                </button>
                 <div className="h-px bg-slate-800/80 my-1.5" />
                 <div className="px-3 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
                   {t('menu_theme_select')}
@@ -2760,6 +2864,18 @@ export function App() {
                 >
                   <Store className="w-3.5 h-3.5 text-indigo-400" />
                   <span>{t('hub_btn')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setScheduledTasksFocusId(null);
+                    setIsScheduledTasksOpen(true);
+                    setOpenMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2.5 text-left text-xs text-slate-200 hover:bg-slate-800/80 hover:text-white transition-colors cursor-pointer"
+                >
+                  <Clock className="w-3.5 h-3.5 text-amber-400" />
+                  <span>{t('sched_menu_btn')}</span>
                 </button>
                 <button
                   type="button"
@@ -4617,6 +4733,57 @@ export function App() {
         onSummaryChange={(summary) => setToolboxActiveCount(summary.total_active)}
       />
       </ErrorBoundary>
+      )}
+
+      {/* Built-in Scheduled Tasks & Intelligent Patrol Modal */}
+      {isScheduledTasksOpen && (
+      <ErrorBoundary
+        scope="modal"
+        scopeLabel="ScheduledTasks"
+        onRecover={() => setIsScheduledTasksOpen(false)}
+      >
+      <ScheduledTasksModal
+        isOpen={isScheduledTasksOpen}
+        onClose={() => setIsScheduledTasksOpen(false)}
+        savedSessions={savedSessions}
+        initialTaskId={scheduledTasksFocusId}
+      />
+      </ErrorBoundary>
+      )}
+      {scheduledNotifToast && (
+        <div
+          className={`fixed bottom-12 right-5 max-w-sm rounded-xl border border-slate-700/90 bg-[#0c1220]/95 backdrop-blur-md shadow-2xl p-3.5 text-xs text-slate-100 flex items-start gap-3 ${Z_LAYER.TOAST}`}
+        >
+          <Clock
+            className={`w-4 h-4 mt-0.5 shrink-0 ${
+              scheduledNotifToast.severity === 'error'
+                ? 'text-rose-400'
+                : scheduledNotifToast.severity === 'warning'
+                ? 'text-amber-400'
+                : 'text-emerald-400'
+            }`}
+          />
+          <div
+            className="flex-1 min-w-0 cursor-pointer"
+            onClick={() => {
+              setScheduledTasksFocusId(scheduledNotifToast.taskId);
+              setIsScheduledTasksOpen(true);
+              setScheduledNotifToast(null);
+            }}
+          >
+            <div className="font-semibold text-white truncate">{scheduledNotifToast.title}</div>
+            <div className="text-[11px] text-slate-300 mt-0.5 line-clamp-2">
+              {scheduledNotifToast.body}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setScheduledNotifToast(null)}
+            className="text-slate-400 hover:text-white cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
       )}
 
       {/* 2FA Authenticator, Managed SSH Keys & Vault Security Modal */}

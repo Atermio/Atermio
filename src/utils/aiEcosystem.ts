@@ -197,6 +197,16 @@ export function getInboundMcpConfig(): InboundMcpConfig {
           bearer_token: token,
           require_auth: typeof parsed.require_auth === 'boolean' ? parsed.require_auth : true,
           skip_approval: typeof parsed.skip_approval === 'boolean' ? parsed.skip_approval : false,
+          allow_gui_observe:
+            typeof parsed.allow_gui_observe === 'boolean' ? parsed.allow_gui_observe : false,
+          allow_gui_control:
+            typeof parsed.allow_gui_control === 'boolean' ? parsed.allow_gui_control : false,
+          gui_lease_minutes:
+            typeof parsed.gui_lease_minutes === 'number' &&
+            parsed.gui_lease_minutes >= -1 &&
+            parsed.gui_lease_minutes <= 60
+              ? Math.floor(parsed.gui_lease_minutes)
+              : 5,
         };
       }
     }
@@ -209,6 +219,9 @@ export function getInboundMcpConfig(): InboundMcpConfig {
     bearer_token: generateInboundMcpToken(),
     require_auth: true,
     skip_approval: false,
+    allow_gui_observe: false,
+    allow_gui_control: false,
+    gui_lease_minutes: 5,
   };
   saveInboundMcpConfig(initial);
   return initial;
@@ -239,6 +252,9 @@ export function saveInboundMcpConfig(config: InboundMcpConfig): void {
     );
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('atermio_inbound_mcp_updated', { detail: config }));
+      import('./preferencesSync')
+        .then(({ schedulePreferencesMirrorSync }) => schedulePreferencesMirrorSync())
+        .catch(() => {});
     }
   } catch (nonFatalErr) {
     reportNonFatalError('aiEcosystem', nonFatalErr);

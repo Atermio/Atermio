@@ -493,6 +493,9 @@ export interface InboundMcpConfig {
   bearer_token: string;
   require_auth: boolean;
   skip_approval?: boolean;
+  allow_gui_observe?: boolean;
+  allow_gui_control?: boolean;
+  gui_lease_minutes?: number;
 }
 
 export interface InboundMcpStatus {
@@ -501,6 +504,9 @@ export interface InboundMcpStatus {
   port: number;
   require_auth: boolean;
   skip_approval?: boolean;
+  allow_gui_observe?: boolean;
+  allow_gui_control?: boolean;
+  gui_lease_minutes?: number;
   total_requests: number;
   last_error?: string | null;
 }
@@ -651,6 +657,7 @@ export interface CloudSyncScope {
   managedKeys?: boolean;
   bastionProviders?: boolean;
   hubSources?: boolean;
+  scheduledTasks?: boolean;
 }
 
 export interface CloudSyncProviderProfile {
@@ -1089,4 +1096,135 @@ export interface HubKbPack {
   filename: string;
   content: string;
   tags: string[];
+}
+
+// ==================== Scheduled Tasks & Intelligent Patrol ====================
+
+export interface ScheduledTaskSchedule {
+  kind: 'interval' | 'daily' | 'weekly' | 'once' | 'cron';
+  cronExpr: string;
+  intervalMinutes: number;
+  timeOfDay: string;
+  weekdays: number[];
+  runAtIso?: string | null;
+}
+
+export interface ScheduledTaskOutputConfig {
+  saveRawLog: boolean;
+  templateId?: string | null;
+  enableAiSummary: boolean;
+  aiPromptExtra?: string | null;
+  reportDir?: string | null;
+}
+
+export interface ScheduledRemediationAction {
+  id: string;
+  label: string;
+  command: string;
+  verifyCommand?: string | null;
+  authHash: string;
+}
+
+export interface ScheduledTaskFailurePolicy {
+  aiPolicy: 'off' | 'diagnose_only' | 'propose_approval' | 'auto_remediate_allowlisted';
+  /** 0 = unlimited read-only diagnostic steps (soft ceiling 50), or positive integer */
+  maxDiagSteps: number;
+  allowlistedRemediations: ScheduledRemediationAction[];
+  cooldownMinutes: number;
+}
+
+export interface ScheduledTaskNotifyConfig {
+  desktop: 'never' | 'on_failure' | 'always';
+  email: 'never' | 'on_failure' | 'always';
+  emailRecipients?: string | null;
+}
+
+export interface ScheduledTask {
+  id: string;
+  name: string;
+  enabled: boolean;
+  targetSessionIds: string[];
+  schedule: ScheduledTaskSchedule;
+  missedRunPolicy: 'skip' | 'catch_up_once';
+  timeoutMs: number;
+  command: string;
+  precheckCommand?: string | null;
+  riskLevel: RiskLevel;
+  allowUnattendedHighRisk: boolean;
+  authorizationHash?: string | null;
+  maxRuns?: number | null;
+  runCount: number;
+  expiresAtMs?: number | null;
+  mcpTriggerable: boolean;
+  output: ScheduledTaskOutputConfig;
+  onFailure: ScheduledTaskFailurePolicy;
+  notify: ScheduledTaskNotifyConfig;
+  lastRunAtMs?: number | null;
+  lastStatus?: string | null;
+  lastRemediationAtMs?: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface ReportTemplate {
+  id: string;
+  name: string;
+  format: 'markdown' | 'html' | 'json';
+  content: string;
+  builtin?: boolean;
+  updatedAtMs: number;
+}
+
+export interface EmailNotifyConfig {
+  enabled: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  security: 'starttls' | 'tls' | 'none';
+  username: string;
+  password: string;
+  fromAddress: string;
+  toAddresses: string;
+  subjectPrefix: string;
+}
+
+export interface ScheduledHostRunResult {
+  sessionId: string;
+  sessionName: string;
+  hostLabel: string;
+  precheckPassed?: boolean | null;
+  exitCode: number;
+  durationMs: number;
+  output: string;
+  error?: string | null;
+}
+
+export interface ScheduledRunRecord {
+  runId: string;
+  taskId: string;
+  taskName: string;
+  trigger: 'schedule' | 'manual' | 'mcp' | string;
+  startedAtMs: number;
+  finishedAtMs: number;
+  durationMs: number;
+  status: string;
+  hostResults: ScheduledHostRunResult[];
+  renderedReport?: string | null;
+  reportFilePath?: string | null;
+  rawLogPath?: string | null;
+  aiSummary?: string | null;
+  aiDiagnosis?: string | null;
+  diagStepsRun: number;
+  proposedRemediation?: string[] | null;
+  remediationExecuted?: string | null;
+  emailSent: boolean;
+  emailError?: string | null;
+}
+
+export interface ScheduledNotificationEvent {
+  taskId: string;
+  runId: string;
+  title: string;
+  body: string;
+  severity: 'info' | 'warning' | 'error';
+  hasProposedRemediation: boolean;
 }

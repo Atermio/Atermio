@@ -507,10 +507,20 @@ pub struct InboundMcpConfig {
     pub require_auth: bool,
     #[serde(default)]
     pub skip_approval: bool,
+    #[serde(default)]
+    pub allow_gui_observe: bool,
+    #[serde(default)]
+    pub allow_gui_control: bool,
+    #[serde(default = "default_gui_lease_minutes")]
+    pub gui_lease_minutes: i32,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_gui_lease_minutes() -> i32 {
+    5
 }
 
 impl Default for InboundMcpConfig {
@@ -521,6 +531,9 @@ impl Default for InboundMcpConfig {
             bearer_token: String::new(),
             require_auth: true,
             skip_approval: false,
+            allow_gui_observe: false,
+            allow_gui_control: false,
+            gui_lease_minutes: 5,
         }
     }
 }
@@ -532,6 +545,9 @@ pub struct InboundMcpStatus {
     pub port: u16,
     pub require_auth: bool,
     pub skip_approval: bool,
+    pub allow_gui_observe: bool,
+    pub allow_gui_control: bool,
+    pub gui_lease_minutes: i32,
     pub total_requests: u64,
     pub last_error: Option<String>,
 }
@@ -580,6 +596,16 @@ pub struct McpOpenSessionRequest {
     pub force_new_tab: bool,
     #[serde(default = "default_true")]
     pub focus: bool,
+    #[serde(default)]
+    pub allow_graphical: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpGuiControlStateEvent {
+    pub session_id: String,
+    pub active: bool,
+    pub expires_at_ms: u64,
+    pub client_hint: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -661,6 +687,7 @@ pub struct InboundMcpServerManager {
     open_session_waiters: Arc<Mutex<OpenSessionWaiterMap>>,
     close_session_waiters: Arc<Mutex<CloseSessionWaiterMap>>,
     operations: Arc<Mutex<VecDeque<McpOperationRecord>>>,
+    gui_control_leases: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl Default for InboundMcpServerManager {
@@ -790,6 +817,7 @@ impl InboundMcpServerManager {
             open_session_waiters: Arc::new(Mutex::new(HashMap::new())),
             close_session_waiters: Arc::new(Mutex::new(HashMap::new())),
             operations: Arc::new(Mutex::new(VecDeque::new())),
+            gui_control_leases: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -868,6 +896,64 @@ impl InboundMcpServerManager {
         self.operations.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    pub fn grant_gui_lease(&self, session_id: &str, minutes: i32) -> u64 {
+        let (stored_exp, event_exp) = if minutes < 0 {
+            // Unlimited lease until Emergency Stop or tab close; emit 0 so JS avoids setTimeout overflow.
+            (u64::MAX, 0u64)
+        } else {
+            let now = now_epoch_ms();
+            let expires = now.saturating_add((minutes as u64).saturating_mul(60_000));
+            (expires, expires)
+        };
+        let mut leases = self
+            .gui_control_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        leases.insert(session_id.to_string(), stored_exp);
+        event_exp
+    }
+
+    pub fn has_active_gui_lease(&self, session_id: &str) -> Option<u64> {
+        let now = now_epoch_ms();
+        let mut leases = self
+            .gui_control_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&exp) = leases.get(session_id) {
+            if exp > now {
+                return Some(exp);
+            }
+            leases.remove(session_id);
+        }
+        None
+    }
+
+    pub fn revoke_gui_lease(&self, session_id: &str) -> bool {
+        let mut leases = self
+            .gui_control_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        leases.remove(session_id).is_some()
+    }
+
+    pub fn revoke_all_gui_leases(&self) -> Vec<String> {
+        let mut leases = self
+            .gui_control_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        leases.drain().map(|(k, _)| k).collect()
+    }
+
+    pub fn active_gui_leases_count(&self) -> usize {
+        let now = now_epoch_ms();
+        let mut leases = self
+            .gui_control_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        leases.retain(|_, exp| *exp > now);
+        leases.len()
+    }
+
     /// Signals the local Inbound MCP HTTP server to shut down and unblocks any pending approval waiters.
     pub fn stop(&self) {
         {
@@ -895,6 +981,11 @@ impl InboundMcpServerManager {
         for (_, tx) in close_waiters.drain() {
             let _ = tx.send(Err("Inbound MCP server stopped".to_string()));
         }
+        let mut leases = self
+            .gui_control_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        leases.clear();
     }
 
     pub fn status(&self) -> InboundMcpStatus {
@@ -906,6 +997,9 @@ impl InboundMcpServerManager {
             port,
             require_auth: rt.config.require_auth && !rt.config.bearer_token.trim().is_empty(),
             skip_approval: rt.config.skip_approval,
+            allow_gui_observe: rt.config.allow_gui_observe,
+            allow_gui_control: rt.config.allow_gui_control,
+            gui_lease_minutes: rt.config.gui_lease_minutes,
             total_requests: rt
                 .total_requests
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -1445,6 +1539,157 @@ fn inbound_tools_catalog() -> serde_json::Value {
                     }
                 },
                 "required": ["path"]
+            }
+        },
+        {
+            "name": "open_remote_desktop",
+            "description": "Open (or focus an already-open) graphical remote desktop session tab (RDP or VNC) in Atermio and wait until connected so subsequent Computer Use screen captures and GUI actions can operate on it. Requires `allow_gui_observe` or `allow_gui_control` enabled in Atermio Inbound MCP settings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target saved or open RDP/VNC session ID, host IP/hostname, or session name."
+                    },
+                    "host": {
+                        "type": "string",
+                        "description": "Optional host IP or hostname alias (used if session_id is omitted)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional saved session name alias (used if session_id and host are omitted)."
+                    },
+                    "user": {
+                        "type": "string",
+                        "description": "Optional username to disambiguate when multiple sessions share the same host."
+                    },
+                    "port": {
+                        "type": "integer",
+                        "description": "Optional port to disambiguate when multiple sessions share the same host."
+                    },
+                    "force_new_tab": {
+                        "type": "boolean",
+                        "description": "If true, open a brand new tab instead of reusing an open tab for the same host (default false)."
+                    },
+                    "focus": {
+                        "type": "boolean",
+                        "description": "If true (default), bring the opened or reused remote desktop tab to the foreground."
+                    },
+                    "wait_ready_ms": {
+                        "type": "integer",
+                        "description": "Maximum milliseconds to wait for RDP/VNC connection readiness (default 20000, range 1000-45000)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "capture_remote_screen",
+            "description": "Capture a live screenshot (PNG image content block + coordinate metadata) of an open RDP or VNC session in Atermio. Requires `allow_gui_observe` or `allow_gui_control` enabled.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target open RDP or VNC session ID, host IP, or name. Omit to capture the active session."
+                    },
+                    "max_width": {
+                        "type": "integer",
+                        "description": "Optional max image width in pixels to downscale high-DPI desktops (default 1280, range 320-3840)."
+                    },
+                    "region": {
+                        "type": "object",
+                        "description": "Optional crop rectangle in remote desktop pixels.",
+                        "properties": {
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "width": { "type": "integer" },
+                            "height": { "type": "integer" }
+                        },
+                        "required": ["x", "y", "width", "height"]
+                    }
+                }
+            }
+        },
+        {
+            "name": "send_remote_gui_action",
+            "description": "Inject mouse and keyboard actions into an open RDP or VNC session for Computer Use automation. Requires `allow_gui_control` enabled and operator approval (or an active GUI control lease). Supports single action fields or an ordered `actions` batch, plus optional `capture_after_ms` to return a fresh screenshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target open RDP or VNC session ID, host IP, or name. Omit for active session."
+                    },
+                    "coordinate_space": {
+                        "type": "string",
+                        "enum": ["remote_pixels", "normalized_1000"],
+                        "description": "Coordinate system for x/y coordinates: `remote_pixels` (default, matches remote_width x remote_height) or `normalized_1000` (0..1000 scale)."
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["move", "click", "double_click", "right_click", "middle_click", "drag", "scroll", "type_text", "key_combo", "wait"],
+                        "description": "Single GUI action type (alternative to `actions` array)."
+                    },
+                    "x": { "type": "number", "description": "Target X coordinate." },
+                    "y": { "type": "number", "description": "Target Y coordinate." },
+                    "to_x": { "type": "number", "description": "End X coordinate for `drag`." },
+                    "to_y": { "type": "number", "description": "End Y coordinate for `drag`." },
+                    "delta_y": { "type": "integer", "description": "Scroll wheel ticks for `scroll` (positive=up, negative=down)." },
+                    "text": { "type": "string", "description": "Text to type for `type_text`." },
+                    "keys": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Key combination for `key_combo` (e.g. [\"Win\",\"R\"], [\"Ctrl\",\"Alt\",\"Del\"], [\"Enter\"])."
+                    },
+                    "ms": { "type": "integer", "description": "Milliseconds for `wait` action (50-5000)." },
+                    "actions": {
+                        "type": "array",
+                        "description": "Optional ordered list of up to 20 GUI action objects (each with `action` and its parameters).",
+                        "items": { "type": "object" }
+                    },
+                    "capture_after_ms": {
+                        "type": "integer",
+                        "description": "If set (0-5000), wait this many ms after executing actions and attach a fresh PNG screenshot in the response."
+                    },
+                    "max_width": {
+                        "type": "integer",
+                        "description": "Max image width when `capture_after_ms` is set (default 1280)."
+                    },
+                    "explanation": {
+                        "type": "string",
+                        "description": "Concise operational purpose shown in the approval & audit card."
+                    },
+                    "approval_timeout_ms": {
+                        "type": "integer",
+                        "description": "Optional shorter operator approval wait timeout in ms (default 180000, range 1000-180000; fails closed)."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "description": "Optional idempotency key to prevent duplicate GUI actions on retry."
+                    }
+                }
+            }
+        },
+        {
+            "name": "list_scheduled_tasks",
+            "description": "List Atermio built-in scheduled tasks, their schedule, risk level, mcp_triggerable flag, and last run status (read-only; external MCP clients cannot create or modify scheduled tasks).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "trigger_scheduled_task",
+            "description": "Trigger an existing Atermio scheduled task by `task_id` or exact `name`. Only tasks explicitly marked `mcp_triggerable: true` by the local operator may be triggered via MCP.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Task ID or exact task name from list_scheduled_tasks."
+                    }
+                },
+                "required": ["task_id"]
             }
         }
     ])
@@ -2305,10 +2550,14 @@ async fn execute_inbound_mcp_tool(
                             }
                         });
                     let has_auth = session_has_auth(s);
+                    let is_graphical = matches!(s.session_type.as_str(), "rdp" | "vnc" | "spice");
+                    let mcp_gui_supported = matches!(s.session_type.as_str(), "rdp" | "vnc");
                     serde_json::json!({
                         "id": s.id,
                         "name": s.name,
                         "session_type": s.session_type,
+                        "protocol_category": if is_graphical { "graphical" } else { "cli" },
+                        "mcp_gui_supported": mcp_gui_supported,
                         "host": s.host,
                         "port": s.port,
                         "user": s.user,
@@ -2370,6 +2619,7 @@ async fn execute_inbound_mcp_tool(
                 port,
                 force_new_tab,
                 focus,
+                allow_graphical: false,
             };
             let opened = await_inbound_mcp_open_session(mgr, app, req).await?;
             register_opened_session_in_workspace(mgr, &opened);
@@ -2515,6 +2765,25 @@ async fn execute_inbound_mcp_tool(
             if let Some(dev_mgr) = app.try_state::<crate::device::DeviceSessionManager>() {
                 dev_mgr.close_session(&closed.session_id);
             }
+            if let Some(gfx_mgr) = app.try_state::<crate::graphical::GraphicalSessionManager>() {
+                gfx_mgr.close_all_for_session(&closed.session_id);
+            }
+            if let Some(rdp_mgr) = app.try_state::<crate::rdp_embed::EmbeddedRdpManager>() {
+                if let Some(win) = app.get_webview_window("main") {
+                    rdp_mgr.close_session_on_window(&win, &closed.session_id);
+                }
+            }
+            if mgr.revoke_gui_lease(&closed.session_id) {
+                let _ = app.emit(
+                    "mcp-gui-control-state",
+                    McpGuiControlStateEvent {
+                        session_id: closed.session_id.clone(),
+                        active: false,
+                        expires_at_ms: 0,
+                        client_hint: client_hint.to_string(),
+                    },
+                );
+            }
             crate::remote::close_telnet_session(&closed.session_id);
             crate::sftp_client::close_session_channel(&closed.session_id);
             crate::session_logs::close_session_log_internal(&closed.session_id);
@@ -2537,14 +2806,23 @@ async fn execute_inbound_mcp_tool(
                 .as_deref()
                 .unwrap_or("manual")
                 .to_string();
-            let require_auth = {
+            let (require_auth, allow_gui_observe, allow_gui_control, gui_lease_minutes) = {
                 let rt = mgr.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                rt.config.require_auth && !rt.config.bearer_token.trim().is_empty()
+                (
+                    rt.config.require_auth && !rt.config.bearer_token.trim().is_empty(),
+                    rt.config.allow_gui_observe,
+                    rt.config.allow_gui_control,
+                    rt.config.gui_lease_minutes,
+                )
             };
             serde_json::to_string_pretty(&serde_json::json!({
                 "approval_mode": approval_mode,
                 "skip_approval": mcp_skip_approval,
                 "require_auth": require_auth,
+                "allow_gui_observe": allow_gui_observe,
+                "allow_gui_control": allow_gui_control,
+                "gui_lease_minutes": gui_lease_minutes,
+                "active_gui_leases_count": mgr.active_gui_leases_count(),
                 "privacy_masking_enabled": ws_snapshot.privacy_masking,
                 "default_approval_timeout_ms": 180_000,
                 "min_approval_timeout_ms": 1_000,
@@ -4162,7 +4440,846 @@ async fn execute_inbound_mcp_tool(
             .await
             .map_err(|e| format!("KB read join error: {}", e))?
         }
+        "list_scheduled_tasks" => {
+            let sched = app
+                .try_state::<crate::scheduler::SchedulerManager>()
+                .ok_or_else(|| "Scheduler manager unavailable".to_string())?;
+            let tasks: Vec<serde_json::Value> = sched
+                .list_tasks_snapshot()
+                .into_iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "id": t.id,
+                        "name": t.name,
+                        "enabled": t.enabled,
+                        "target_session_ids": t.target_session_ids,
+                        "cron": crate::scheduler::effective_cron_expr(&t.schedule),
+                        "risk_level": t.risk_level,
+                        "mcp_triggerable": t.mcp_triggerable,
+                        "run_count": t.run_count,
+                        "last_run_at_ms": t.last_run_at_ms,
+                        "last_status": t.last_status,
+                    })
+                })
+                .collect();
+            serde_json::to_string_pretty(&tasks).map_err(|e| e.to_string())
+        }
+        "trigger_scheduled_task" => {
+            let target = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Parameter `task_id` is required".to_string())?;
+            let sched = app
+                .try_state::<crate::scheduler::SchedulerManager>()
+                .ok_or_else(|| "Scheduler manager unavailable".to_string())?;
+            let task = sched
+                .list_tasks_snapshot()
+                .into_iter()
+                .find(|t| t.id == target || t.name.eq_ignore_ascii_case(target))
+                .ok_or_else(|| format!("Scheduled task '{}' not found. Call list_scheduled_tasks first.", target))?;
+            if !task.mcp_triggerable {
+                return Err(format!(
+                    "Scheduled task '{}' is not enabled for external MCP triggering (`mcp_triggerable: false`).",
+                    task.name
+                ));
+            }
+            let rec = sched.execute_task_by_id(app, &task.id, "mcp").await?;
+            serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
+        }
         _ => Err(format!("Unknown Atermio MCP tool '{}'", tool_name)),
+    }
+}
+
+fn resolve_gui_coordinates(
+    raw_x: f64,
+    raw_y: f64,
+    remote_w: u32,
+    remote_h: u32,
+    coord_space: &str,
+) -> (i32, i32) {
+    let max_x = remote_w.saturating_sub(1) as f64;
+    let max_y = remote_h.saturating_sub(1) as f64;
+    if coord_space.eq_ignore_ascii_case("normalized_1000") {
+        let nx = (raw_x.clamp(0.0, 1000.0) / 1000.0 * max_x).round() as i32;
+        let ny = (raw_y.clamp(0.0, 1000.0) / 1000.0 * max_y).round() as i32;
+        (nx.clamp(0, max_x as i32), ny.clamp(0, max_y as i32))
+    } else {
+        (
+            raw_x.round().clamp(0.0, max_x) as i32,
+            raw_y.round().clamp(0.0, max_y) as i32,
+        )
+    }
+}
+
+async fn capture_graphical_screen_blocks(
+    app: &AppHandle,
+    resolved_sid: &str,
+    sess_type: &str,
+    session_label: &str,
+    max_width: u32,
+    region: Option<(u32, u32, u32, u32)>,
+) -> Result<(Vec<serde_json::Value>, u32, u32), String> {
+    let (remote_w, remote_h, rgba) = match sess_type {
+        "rdp" => {
+            let rdp_mgr = app
+                .try_state::<crate::rdp_embed::EmbeddedRdpManager>()
+                .ok_or_else(|| "Embedded RDP manager unavailable".to_string())?;
+            rdp_mgr.capture_rgba_from_app(app, resolved_sid).await?
+        }
+        "vnc" => {
+            let gfx_mgr = app
+                .try_state::<crate::graphical::GraphicalSessionManager>()
+                .ok_or_else(|| "Graphical session manager unavailable".to_string())?;
+            gfx_mgr.capture_vnc_rgba(resolved_sid)?
+        }
+        other => {
+            return Err(format!(
+                "Session '{}' has type '{}', which does not support MCP screen capture (only RDP and VNC are supported).",
+                session_label, other
+            ));
+        }
+    };
+
+    let (work_w, work_h, work_rgba, cropped_region) = if let Some((rx, ry, rw, rh)) = region {
+        let (cw, ch, buf) = crate::graphical::crop_rgba_region(remote_w, remote_h, &rgba, rx, ry, rw, rh)?;
+        (cw, ch, buf, Some(serde_json::json!({ "x": rx, "y": ry, "width": cw, "height": ch })))
+    } else {
+        (remote_w, remote_h, rgba, None)
+    };
+
+    let (img_w, img_h, final_rgba) =
+        crate::graphical::downscale_rgba_if_needed(work_w, work_h, &work_rgba, max_width);
+    let png_bytes = crate::graphical::encode_rgba_to_png_bytes(img_w, img_h, &final_rgba)?;
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+
+    let meta = serde_json::json!({
+        "session_id": resolved_sid,
+        "session_name": session_label,
+        "protocol": sess_type,
+        "remote_width": remote_w,
+        "remote_height": remote_h,
+        "image_width": img_w,
+        "image_height": img_h,
+        "png_bytes": png_bytes.len(),
+        "coordinate_space": "remote_pixels",
+        "region": cropped_region,
+    });
+    let meta_text = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+
+    Ok((
+        vec![
+            serde_json::json!({
+                "type": "image",
+                "data": b64,
+                "mimeType": "image/png"
+            }),
+            serde_json::json!({
+                "type": "text",
+                "text": meta_text
+            }),
+        ],
+        remote_w,
+        remote_h,
+    ))
+}
+
+async fn execute_single_gui_action(
+    app: &AppHandle,
+    resolved_sid: &str,
+    sess_type: &str,
+    remote_w: u32,
+    remote_h: u32,
+    coord_space: &str,
+    action_obj: &serde_json::Value,
+) -> Result<String, String> {
+    let kind = action_obj
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Each GUI action object requires an `action` field".to_string())?;
+
+    if kind == "wait" {
+        let ms = action_obj
+            .get("ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(500)
+            .clamp(50, 5_000);
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        return Ok(format!("wait({}ms)", ms));
+    }
+
+    match sess_type {
+        "rdp" => {
+            let rdp_mgr = app
+                .try_state::<crate::rdp_embed::EmbeddedRdpManager>()
+                .ok_or_else(|| "Embedded RDP manager unavailable".to_string())?;
+            match kind {
+                "move" => {
+                    let x = action_obj.get("x").and_then(|v| v.as_f64()).ok_or("`x` required for move")?;
+                    let y = action_obj.get("y").and_then(|v| v.as_f64()).ok_or("`y` required for move")?;
+                    let (px, py) = resolve_gui_coordinates(x, y, remote_w, remote_h, coord_space);
+                    rdp_mgr.send_mouse_event_from_app(app, resolved_sid, "move", px, py, "left", 0).await?;
+                    Ok(format!("move({},{})", px, py))
+                }
+                "click" | "right_click" | "middle_click" => {
+                    let x = action_obj.get("x").and_then(|v| v.as_f64()).ok_or("`x` required for click")?;
+                    let y = action_obj.get("y").and_then(|v| v.as_f64()).ok_or("`y` required for click")?;
+                    let (px, py) = resolve_gui_coordinates(x, y, remote_w, remote_h, coord_space);
+                    let btn = match kind {
+                        "right_click" => "right",
+                        "middle_click" => "middle",
+                        _ => "left",
+                    };
+                    rdp_mgr.send_mouse_event_from_app(app, resolved_sid, "down", px, py, btn, 0).await?;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    rdp_mgr.send_mouse_event_from_app(app, resolved_sid, "up", px, py, btn, 0).await?;
+                    Ok(format!("{}({},{})", kind, px, py))
+                }
+                "double_click" => {
+                    let x = action_obj.get("x").and_then(|v| v.as_f64()).ok_or("`x` required for double_click")?;
+                    let y = action_obj.get("y").and_then(|v| v.as_f64()).ok_or("`y` required for double_click")?;
+                    let (px, py) = resolve_gui_coordinates(x, y, remote_w, remote_h, coord_space);
+                    rdp_mgr.send_mouse_event_from_app(app, resolved_sid, "down", px, py, "left", 0).await?;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    rdp_mgr.send_mouse_event_from_app(app, resolved_sid, "up", px, py, "left", 0).await?;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    rdp_mgr.send_mouse_event_from_app(app, resolved_sid, "dblclick", px, py, "left", 0).await?;
+                    Ok(format!("double_click({},{})", px, py))
+                }
+                "drag" => {
+                    let sx = action_obj.get("x").or_else(|| action_obj.get("from_x")).and_then(|v| v.as_f64()).ok_or("`x` required for drag")?;
+                    let sy = action_obj.get("y").or_else(|| action_obj.get("from_y")).and_then(|v| v.as_f64()).ok_or("`y` required for drag")?;
+                    let ex = action_obj.get("to_x").and_then(|v| v.as_f64()).ok_or("`to_x` required for drag")?;
+                    let ey = action_obj.get("to_y").and_then(|v| v.as_f64()).ok_or("`to_y` required for drag")?;
+                    let (p0x, p0y) = resolve_gui_coordinates(sx, sy, remote_w, remote_h, coord_space);
+                    let (p1x, p1y) = resolve_gui_coordinates(ex, ey, remote_w, remote_h, coord_space);
+                    rdp_mgr.send_mouse_event_from_app(app, resolved_sid, "down", p0x, p0y, "left", 0).await?;
+                    for step in 1..=6 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let ix = p0x + (p1x - p0x) * step / 6;
+                        let iy = p0y + (p1y - p0y) * step / 6;
+                        rdp_mgr.send_mouse_event_from_app(app, resolved_sid, "move_pressed", ix, iy, "left", 0).await?;
+                    }
+                    rdp_mgr.send_mouse_event_from_app(app, resolved_sid, "up", p1x, p1y, "left", 0).await?;
+                    Ok(format!("drag({},{})->({},{})", p0x, p0y, p1x, p1y))
+                }
+                "scroll" => {
+                    let x = action_obj.get("x").and_then(|v| v.as_f64()).unwrap_or((remote_w / 2) as f64);
+                    let y = action_obj.get("y").and_then(|v| v.as_f64()).unwrap_or((remote_h / 2) as f64);
+                    let delta_y = action_obj.get("delta_y").and_then(|v| v.as_i64()).unwrap_or(-3) as i32;
+                    let (px, py) = resolve_gui_coordinates(x, y, remote_w, remote_h, coord_space);
+                    rdp_mgr.send_mouse_event_from_app(app, resolved_sid, "wheel", px, py, "left", delta_y).await?;
+                    Ok(format!("scroll({},{},delta={})", px, py, delta_y))
+                }
+                "key_combo" => {
+                    let keys: Vec<String> = action_obj
+                        .get("keys")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|k| k.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    if keys.is_empty() {
+                        return Err("`keys` array is required for key_combo".to_string());
+                    }
+                    let mut encoded: Vec<i32> = Vec::with_capacity(keys.len());
+                    for k in &keys {
+                        let (sc, ext) = crate::rdp_embed::map_key_name_to_at_scancode(k)
+                            .ok_or_else(|| format!("Unsupported RDP key name '{}'", k))?;
+                        encoded.push(crate::rdp_embed::encode_at_scancode(sc, ext));
+                    }
+                    let mut steps: Vec<(bool, i32)> = Vec::with_capacity(encoded.len() * 2);
+                    for &k in &encoded {
+                        steps.push((false, k));
+                    }
+                    for &k in encoded.iter().rev() {
+                        steps.push((true, k));
+                    }
+                    let atomic = encoded.len() >= 2;
+                    rdp_mgr.send_scancode_steps_from_app(app, resolved_sid, steps, atomic).await?;
+                    Ok(format!("key_combo({})", keys.join("+")))
+                }
+                "type_text" => {
+                    let text = action_obj.get("text").and_then(|v| v.as_str()).ok_or("`text` required for type_text")?;
+                    if text.is_empty() {
+                        return Ok("type_text(empty)".to_string());
+                    }
+                    // Prefer clipboard paste (Ctrl+V) on RDP so active remote IMEs (e.g. Chinese),
+                    // spaces, Shift/uppercase, and underscores are never mangled by scan-code timing.
+                    if crate::native_clipboard::write_system_clipboard_text(text.to_string()).is_ok() {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        let lctrl = crate::rdp_embed::encode_at_scancode(0x1D, false);
+                        let key_v = crate::rdp_embed::encode_at_scancode(0x2F, false);
+                        let steps = vec![(false, lctrl), (false, key_v), (true, key_v), (true, lctrl)];
+                        rdp_mgr.send_scancode_steps_from_app(app, resolved_sid, steps, true).await?;
+                        return Ok(format!("type_text_paste({} chars)", text.chars().count()));
+                    }
+                    let mut steps: Vec<(bool, i32)> = Vec::new();
+                    let lshift = crate::rdp_embed::encode_at_scancode(0x2A, false);
+                    for ch in text.chars() {
+                        if let Some((sc, ext, shift)) = crate::rdp_embed::ascii_char_to_at_scancode(ch) {
+                            let code = crate::rdp_embed::encode_at_scancode(sc, ext);
+                            if shift {
+                                steps.push((false, lshift));
+                            }
+                            steps.push((false, code));
+                            steps.push((true, code));
+                            if shift {
+                                steps.push((true, lshift));
+                            }
+                        }
+                    }
+                    rdp_mgr.send_scancode_steps_from_app(app, resolved_sid, steps, false).await?;
+                    Ok(format!("type_text({} chars)", text.chars().count()))
+                }
+                other => Err(format!("Unsupported GUI action '{}'", other)),
+            }
+        }
+        "vnc" => {
+            let gfx_mgr = app
+                .try_state::<crate::graphical::GraphicalSessionManager>()
+                .ok_or_else(|| "Graphical session manager unavailable".to_string())?;
+            match kind {
+                "move" => {
+                    let x = action_obj.get("x").and_then(|v| v.as_f64()).ok_or("`x` required for move")?;
+                    let y = action_obj.get("y").and_then(|v| v.as_f64()).ok_or("`y` required for move")?;
+                    let (px, py) = resolve_gui_coordinates(x, y, remote_w, remote_h, coord_space);
+                    gfx_mgr.send_vnc_pointer(resolved_sid, 0, px as u16, py as u16)?;
+                    Ok(format!("move({},{})", px, py))
+                }
+                "click" | "right_click" | "middle_click" => {
+                    let x = action_obj.get("x").and_then(|v| v.as_f64()).ok_or("`x` required for click")?;
+                    let y = action_obj.get("y").and_then(|v| v.as_f64()).ok_or("`y` required for click")?;
+                    let (px, py) = resolve_gui_coordinates(x, y, remote_w, remote_h, coord_space);
+                    let mask: u8 = match kind {
+                        "middle_click" => 2,
+                        "right_click" => 4,
+                        _ => 1,
+                    };
+                    gfx_mgr.send_vnc_pointer(resolved_sid, 0, px as u16, py as u16)?;
+                    gfx_mgr.send_vnc_pointer(resolved_sid, mask, px as u16, py as u16)?;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    gfx_mgr.send_vnc_pointer(resolved_sid, 0, px as u16, py as u16)?;
+                    Ok(format!("{}({},{})", kind, px, py))
+                }
+                "double_click" => {
+                    let x = action_obj.get("x").and_then(|v| v.as_f64()).ok_or("`x` required for double_click")?;
+                    let y = action_obj.get("y").and_then(|v| v.as_f64()).ok_or("`y` required for double_click")?;
+                    let (px, py) = resolve_gui_coordinates(x, y, remote_w, remote_h, coord_space);
+                    for _ in 0..2 {
+                        gfx_mgr.send_vnc_pointer(resolved_sid, 1, px as u16, py as u16)?;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        gfx_mgr.send_vnc_pointer(resolved_sid, 0, px as u16, py as u16)?;
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                    Ok(format!("double_click({},{})", px, py))
+                }
+                "drag" => {
+                    let sx = action_obj.get("x").or_else(|| action_obj.get("from_x")).and_then(|v| v.as_f64()).ok_or("`x` required for drag")?;
+                    let sy = action_obj.get("y").or_else(|| action_obj.get("from_y")).and_then(|v| v.as_f64()).ok_or("`y` required for drag")?;
+                    let ex = action_obj.get("to_x").and_then(|v| v.as_f64()).ok_or("`to_x` required for drag")?;
+                    let ey = action_obj.get("to_y").and_then(|v| v.as_f64()).ok_or("`to_y` required for drag")?;
+                    let (p0x, p0y) = resolve_gui_coordinates(sx, sy, remote_w, remote_h, coord_space);
+                    let (p1x, p1y) = resolve_gui_coordinates(ex, ey, remote_w, remote_h, coord_space);
+                    gfx_mgr.send_vnc_pointer(resolved_sid, 1, p0x as u16, p0y as u16)?;
+                    for step in 1..=6 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let ix = p0x + (p1x - p0x) * step / 6;
+                        let iy = p0y + (p1y - p0y) * step / 6;
+                        gfx_mgr.send_vnc_pointer(resolved_sid, 1, ix as u16, iy as u16)?;
+                    }
+                    gfx_mgr.send_vnc_pointer(resolved_sid, 0, p1x as u16, p1y as u16)?;
+                    Ok(format!("drag({},{})->({},{})", p0x, p0y, p1x, p1y))
+                }
+                "scroll" => {
+                    let x = action_obj.get("x").and_then(|v| v.as_f64()).unwrap_or((remote_w / 2) as f64);
+                    let y = action_obj.get("y").and_then(|v| v.as_f64()).unwrap_or((remote_h / 2) as f64);
+                    let delta_y = action_obj.get("delta_y").and_then(|v| v.as_i64()).unwrap_or(-3).clamp(-10, 10);
+                    let (px, py) = resolve_gui_coordinates(x, y, remote_w, remote_h, coord_space);
+                    let wheel_bit: u8 = if delta_y > 0 { 8 } else { 16 };
+                    let ticks = delta_y.unsigned_abs().max(1);
+                    for _ in 0..ticks {
+                        gfx_mgr.send_vnc_pointer(resolved_sid, wheel_bit, px as u16, py as u16)?;
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        gfx_mgr.send_vnc_pointer(resolved_sid, 0, px as u16, py as u16)?;
+                    }
+                    Ok(format!("scroll({},{},delta={})", px, py, delta_y))
+                }
+                "key_combo" => {
+                    let keys: Vec<String> = action_obj
+                        .get("keys")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|k| k.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    if keys.is_empty() {
+                        return Err("`keys` array is required for key_combo".to_string());
+                    }
+                    let mut syms: Vec<u32> = Vec::with_capacity(keys.len());
+                    for k in &keys {
+                        let sym = crate::graphical::map_key_name_to_x11_keysym(k)
+                            .ok_or_else(|| format!("Unsupported VNC key name '{}'", k))?;
+                        syms.push(sym);
+                    }
+                    for &sym in &syms {
+                        gfx_mgr.send_vnc_key(resolved_sid, true, sym)?;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    for &sym in syms.iter().rev() {
+                        gfx_mgr.send_vnc_key(resolved_sid, false, sym)?;
+                    }
+                    Ok(format!("key_combo({})", keys.join("+")))
+                }
+                "type_text" => {
+                    let text = action_obj.get("text").and_then(|v| v.as_str()).ok_or("`text` required for type_text")?;
+                    if text.is_empty() {
+                        return Ok("type_text(empty)".to_string());
+                    }
+                    let is_ascii = text.chars().all(|c| (c as u32) >= 0x20 && (c as u32) <= 0x7E || c == '\n' || c == '\t');
+                    if is_ascii {
+                        for ch in text.chars() {
+                            let sym = match ch {
+                                '\n' => 0xFF0D,
+                                '\t' => 0xFF09,
+                                c => c as u32,
+                            };
+                            gfx_mgr.send_vnc_key(resolved_sid, true, sym)?;
+                            gfx_mgr.send_vnc_key(resolved_sid, false, sym)?;
+                        }
+                    } else {
+                        gfx_mgr.send_vnc_cut_text(resolved_sid, text.to_string())?;
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        gfx_mgr.send_vnc_key(resolved_sid, true, 0xFFE3)?;
+                        gfx_mgr.send_vnc_key(resolved_sid, true, 'v' as u32)?;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        gfx_mgr.send_vnc_key(resolved_sid, false, 'v' as u32)?;
+                        gfx_mgr.send_vnc_key(resolved_sid, false, 0xFFE3)?;
+                    }
+                    Ok(format!("type_text({} chars)", text.chars().count()))
+                }
+                other => Err(format!("Unsupported GUI action '{}'", other)),
+            }
+        }
+        other => Err(format!(
+            "Session type '{}' does not support MCP GUI action injection (only RDP and VNC are supported).",
+            other
+        )),
+    }
+}
+
+async fn execute_inbound_mcp_tool_content(
+    mgr: &InboundMcpServerManager,
+    app: &AppHandle,
+    client_hint: &str,
+    tool_name: &str,
+    args: &serde_json::Value,
+) -> Result<Vec<serde_json::Value>, String> {
+    let ws_snapshot = mgr.workspace.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (mcp_skip_approval, allow_gui_observe, allow_gui_control, gui_lease_minutes) = {
+        let rt = mgr.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            rt.config.skip_approval,
+            rt.config.allow_gui_observe,
+            rt.config.allow_gui_control,
+            rt.config.gui_lease_minutes,
+        )
+    };
+
+    match tool_name {
+        "open_remote_desktop" => {
+            if !allow_gui_observe && !allow_gui_control {
+                return Err(
+                    "Graphical desktop observation is disabled in Atermio Inbound MCP settings. Enable 'Allow MCP Graphical Observe (RDP/VNC)' in Settings -> AI & MCP first."
+                        .to_string(),
+                );
+            }
+            let target = args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .or_else(|| args.get("host").and_then(|v| v.as_str()))
+                .or_else(|| args.get("name").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "One of `session_id`, `host`, or `name` is required.".to_string())?
+                .to_string();
+            let user = args.get("user").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let port = args.get("port").and_then(|v| v.as_u64()).and_then(|p| u16::try_from(p).ok());
+            let force_new_tab = args.get("force_new_tab").and_then(|v| v.as_bool()).unwrap_or(false);
+            let focus = args.get("focus").and_then(|v| v.as_bool()).unwrap_or(true);
+
+            let req = McpOpenSessionRequest {
+                request_id: format!("mcp-open-gui-{}", uuid::Uuid::new_v4()),
+                target,
+                user,
+                port,
+                force_new_tab,
+                focus,
+                allow_graphical: true,
+            };
+            let opened = await_inbound_mcp_open_session(mgr, app, req).await?;
+            if !matches!(opened.session_type.as_str(), "rdp" | "vnc") {
+                return Err(format!(
+                    "Opened session '{}' has type '{}', which is not an RDP or VNC graphical session.",
+                    opened.name, opened.session_type
+                ));
+            }
+            register_opened_session_in_workspace(mgr, &opened);
+
+            let wait_ready_ms = args
+                .get("wait_ready_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20_000)
+                .clamp(1_000, 45_000);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ready_ms);
+            let mut ready = false;
+            let mut dims: Option<(u32, u32)> = None;
+            let mut last_err: Option<String> = None;
+
+            loop {
+                match opened.session_type.as_str() {
+                    "rdp" => {
+                        if let Some(rdp_mgr) = app.try_state::<crate::rdp_embed::EmbeddedRdpManager>() {
+                            let st = rdp_mgr.query_status_from_app(app, &opened.session_id).await;
+                            if st.state == "connected" && st.active {
+                                ready = true;
+                                if let Ok((w, h, _)) = rdp_mgr.capture_rgba_from_app(app, &opened.session_id).await {
+                                    dims = Some((w, h));
+                                }
+                                break;
+                            }
+                            if st.state == "unsupported" {
+                                last_err = st.error_message;
+                                break;
+                            }
+                            if let Some(e) = st.error_message {
+                                last_err = Some(e);
+                            }
+                        }
+                    }
+                    "vnc" => {
+                        if let Some(gfx_mgr) = app.try_state::<crate::graphical::GraphicalSessionManager>() {
+                            if let Some((w, h)) = gfx_mgr.get_vnc_dimensions(&opened.session_id) {
+                                ready = true;
+                                dims = Some((w, h));
+                                break;
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+
+            let out_json = serde_json::to_string_pretty(&serde_json::json!({
+                "status": if ready { "ready" } else if last_err.is_some() { "error_or_unsupported" } else { "connecting" },
+                "session_id": opened.session_id,
+                "saved_id": opened.saved_id,
+                "name": opened.name,
+                "protocol": opened.session_type,
+                "host": opened.host,
+                "port": opened.port,
+                "already_open": opened.already_open,
+                "focused": opened.focused,
+                "remote_width": dims.map(|(w, _)| w),
+                "remote_height": dims.map(|(_, h)| h),
+                "gui_control_enabled": allow_gui_control,
+                "error": last_err,
+            }))
+            .map_err(|e| e.to_string())?;
+            Ok(vec![serde_json::json!({ "type": "text", "text": out_json })])
+        }
+        "capture_remote_screen" => {
+            if !allow_gui_observe && !allow_gui_control {
+                return Err(
+                    "Graphical desktop observation is disabled in Atermio Inbound MCP settings. Enable 'Allow MCP Graphical Observe (RDP/VNC)' in Settings -> AI & MCP first."
+                        .to_string(),
+                );
+            }
+            let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
+            let sess = sess_cfg.ok_or_else(|| {
+                format!("Session '{}' not found in workspace. Call open_remote_desktop first.", resolved_sid)
+            })?;
+            let max_width = args
+                .get("max_width")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1280)
+                .clamp(320, 3840) as u32;
+            let region = args.get("region").and_then(|r| {
+                Some((
+                    r.get("x")?.as_u64()? as u32,
+                    r.get("y")?.as_u64()? as u32,
+                    r.get("width")?.as_u64()? as u32,
+                    r.get("height")?.as_u64()? as u32,
+                ))
+            });
+            let (blocks, _, _) = capture_graphical_screen_blocks(
+                app,
+                &resolved_sid,
+                &sess.session_type,
+                &sess.name,
+                max_width,
+                region,
+            )
+            .await?;
+            Ok(blocks)
+        }
+        "send_remote_gui_action" => {
+            if !allow_gui_control {
+                return Err(
+                    "Graphical desktop control is disabled in Atermio Inbound MCP settings. Enable 'Allow MCP Graphical Control (Mouse/Keyboard)' in Settings -> AI & MCP first."
+                        .to_string(),
+                );
+            }
+            let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
+            let sess = sess_cfg.ok_or_else(|| {
+                format!("Session '{}' not found in workspace. Call open_remote_desktop first.", resolved_sid)
+            })?;
+            if !matches!(sess.session_type.as_str(), "rdp" | "vnc") {
+                return Err(format!(
+                    "Session '{}' has type '{}', which is not an RDP or VNC session.",
+                    sess.name, sess.session_type
+                ));
+            }
+            let approval_label = format_mcp_approval_session_label(&resolved_sid, Some(&sess));
+            let was_open_tab = ws_snapshot.open_session_ids.iter().any(|id| id == &resolved_sid);
+            if !was_open_tab {
+                return Err(format!(
+                    "Remote desktop '{}' is not currently open in a tab. Call `open_remote_desktop` first.",
+                    approval_label
+                ));
+            }
+
+            let coord_space = args
+                .get("coordinate_space")
+                .and_then(|v| v.as_str())
+                .unwrap_or("remote_pixels");
+            let actions_list: Vec<serde_json::Value> = if let Some(arr) = args.get("actions").and_then(|v| v.as_array()) {
+                if arr.is_empty() || arr.len() > 20 {
+                    return Err("`actions` must contain between 1 and 20 action objects".to_string());
+                }
+                arr.clone()
+            } else if args.get("action").and_then(|v| v.as_str()).is_some() {
+                vec![args.clone()]
+            } else {
+                return Err("Either `action` or `actions` array is required".to_string());
+            };
+
+            let summary_actions = actions_list
+                .iter()
+                .map(|a| a.get("action").and_then(|v| v.as_str()).unwrap_or("unknown"))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            let explanation = args
+                .get("explanation")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("External MCP remote desktop GUI action")
+                .to_string();
+            let approval_timeout_ms = clamp_mcp_approval_timeout_ms(
+                args.get("approval_timeout_ms").and_then(|v| v.as_u64()),
+            );
+            let explicit_op_id = args.get("operation_id").and_then(|v| v.as_str());
+
+            let has_lease = mgr.has_active_gui_lease(&resolved_sid).is_some();
+            let needs_approval = !mcp_skip_approval && !has_lease;
+            let op_id = match begin_tracked_mcp_operation(
+                mgr,
+                explicit_op_id,
+                "mcp-gui",
+                "send_remote_gui_action",
+                &resolved_sid,
+                &approval_label,
+                &format!("GUI [{}]: {}", sess.session_type, summary_actions),
+                if needs_approval { "pending_approval" } else { "running" },
+            ) {
+                McpOperationStart::Replay(cached) => {
+                    return Ok(vec![serde_json::json!({ "type": "text", "text": cached })]);
+                }
+                McpOperationStart::Proceed(id) => id,
+            };
+
+            let approval_state = if needs_approval {
+                let lease_note = if gui_lease_minutes < 0 {
+                    "Approving grants an unlimited GUI control lease on this tab until Emergency Stop or tab close.".to_string()
+                } else if gui_lease_minutes > 0 {
+                    format!(
+                        "Approving grants a {}-minute GUI control lease on this tab (Emergency Stop available anytime).",
+                        gui_lease_minutes
+                    )
+                } else {
+                    "Per-action GUI approval mode (no persistent lease).".to_string()
+                };
+                match await_inbound_mcp_approval(
+                    mgr,
+                    app,
+                    &op_id,
+                    &resolved_sid,
+                    &approval_label,
+                    &format!("[GUI {}] {}", sess.session_type.to_uppercase(), summary_actions),
+                    &format!("{} — {}", explanation, lease_note),
+                    &crate::ai::RiskLevel::Warning,
+                    Some("Remote desktop mouse/keyboard control by external MCP client"),
+                    client_hint,
+                    approval_timeout_ms,
+                )
+                .await
+                {
+                    McpApprovalOutcome::Approved => {
+                        if let Err(err) = verify_session_still_open_after_approval(
+                            mgr,
+                            app,
+                            &resolved_sid,
+                            &approval_label,
+                            true,
+                            false,
+                        ) {
+                            update_tracked_mcp_operation(mgr, &op_id, "failed", None, Some(err.clone()));
+                            return Err(err);
+                        }
+                        if gui_lease_minutes != 0 {
+                            let exp = mgr.grant_gui_lease(&resolved_sid, gui_lease_minutes);
+                            let _ = app.emit(
+                                "mcp-gui-control-state",
+                                McpGuiControlStateEvent {
+                                    session_id: resolved_sid.clone(),
+                                    active: true,
+                                    expires_at_ms: exp,
+                                    client_hint: client_hint.to_string(),
+                                },
+                            );
+                        }
+                        update_tracked_mcp_operation(mgr, &op_id, "running", None, None);
+                        "manual_approved_gui".to_string()
+                    }
+                    McpApprovalOutcome::Rejected => {
+                        let err = format!("Operator rejected MCP GUI control on '{}'", approval_label);
+                        update_tracked_mcp_operation(mgr, &op_id, "rejected", None, Some(err.clone()));
+                        return Err(err);
+                    }
+                    McpApprovalOutcome::TimedOut => {
+                        let err = format!(
+                            "MCP GUI control approval timed out after {}ms (fail-closed reject) on '{}'",
+                            approval_timeout_ms, approval_label
+                        );
+                        update_tracked_mcp_operation(mgr, &op_id, "timed_out", None, Some(err.clone()));
+                        return Err(err);
+                    }
+                }
+            } else if mcp_skip_approval && !has_lease {
+                if gui_lease_minutes != 0 {
+                    let exp = mgr.grant_gui_lease(&resolved_sid, gui_lease_minutes);
+                    let _ = app.emit(
+                        "mcp-gui-control-state",
+                        McpGuiControlStateEvent {
+                            session_id: resolved_sid.clone(),
+                            active: true,
+                            expires_at_ms: exp,
+                            client_hint: client_hint.to_string(),
+                        },
+                    );
+                }
+                "auto_approved_skip_policy".to_string()
+            } else {
+                "active_gui_lease".to_string()
+            };
+
+            // Determine live remote desktop resolution for coordinate normalization
+            let (remote_w, remote_h) = match sess.session_type.as_str() {
+                "rdp" => {
+                    let rdp_mgr = app
+                        .try_state::<crate::rdp_embed::EmbeddedRdpManager>()
+                        .ok_or_else(|| "Embedded RDP manager unavailable".to_string())?;
+                    let (w, h, _) = rdp_mgr.capture_rgba_from_app(app, &resolved_sid).await?;
+                    (w, h)
+                }
+                "vnc" => {
+                    let gfx_mgr = app
+                        .try_state::<crate::graphical::GraphicalSessionManager>()
+                        .ok_or_else(|| "Graphical session manager unavailable".to_string())?;
+                    gfx_mgr
+                        .get_vnc_dimensions(&resolved_sid)
+                        .ok_or_else(|| "VNC session is not connected".to_string())?
+                }
+                _ => unreachable!(),
+            };
+
+            let mut executed_steps: Vec<String> = Vec::with_capacity(actions_list.len());
+            for act in &actions_list {
+                // If user triggered Emergency Stop mid-batch, abort immediately!
+                if gui_lease_minutes != 0 && mgr.has_active_gui_lease(&resolved_sid).is_none() {
+                    let err = format!(
+                        "Aborted MCP GUI batch on '{}': operator triggered Emergency Stop.",
+                        approval_label
+                    );
+                    update_tracked_mcp_operation(mgr, &op_id, "failed", None, Some(err.clone()));
+                    return Err(err);
+                }
+                match execute_single_gui_action(
+                    app,
+                    &resolved_sid,
+                    &sess.session_type,
+                    remote_w,
+                    remote_h,
+                    coord_space,
+                    act,
+                )
+                .await
+                {
+                    Ok(desc) => executed_steps.push(desc),
+                    Err(err) => {
+                        update_tracked_mcp_operation(mgr, &op_id, "failed", None, Some(err.clone()));
+                        return Err(err);
+                    }
+                }
+            }
+
+            let summary_json = serde_json::to_string_pretty(&serde_json::json!({
+                "status": "executed",
+                "operation_id": op_id,
+                "session_id": resolved_sid,
+                "session_name": sess.name,
+                "protocol": sess.session_type,
+                "remote_width": remote_w,
+                "remote_height": remote_h,
+                "coordinate_space": coord_space,
+                "executed_actions": executed_steps,
+                "approval_state": approval_state,
+                "lease_expires_at_ms": mgr.has_active_gui_lease(&resolved_sid),
+            }))
+            .map_err(|e| e.to_string())?;
+            update_tracked_mcp_operation(mgr, &op_id, "completed", Some(summary_json.clone()), None);
+
+            let mut blocks = vec![serde_json::json!({ "type": "text", "text": summary_json })];
+            if let Some(after_ms) = args.get("capture_after_ms").and_then(|v| v.as_u64()) {
+                let wait_clamped = after_ms.min(5_000);
+                if wait_clamped > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_clamped)).await;
+                }
+                let max_width = args.get("max_width").and_then(|v| v.as_u64()).unwrap_or(1280).clamp(320, 3840) as u32;
+                if let Ok((img_blocks, _, _)) = capture_graphical_screen_blocks(
+                    app,
+                    &resolved_sid,
+                    &sess.session_type,
+                    &sess.name,
+                    max_width,
+                    None,
+                )
+                .await
+                {
+                    blocks.extend(img_blocks);
+                }
+            }
+            Ok(blocks)
+        }
+        _ => {
+            let text = execute_inbound_mcp_tool(mgr, app, client_hint, tool_name, args).await?;
+            Ok(vec![serde_json::json!({ "type": "text", "text": text })])
+        }
     }
 }
 
@@ -4222,17 +5339,12 @@ async fn process_jsonrpc_message(
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
 
-            match execute_inbound_mcp_tool(mgr, app, client_hint, tool_name, &arguments).await {
-                Ok(text) => Some(serde_json::json!({
+            match execute_inbound_mcp_tool_content(mgr, app, client_hint, tool_name, &arguments).await {
+                Ok(content_blocks) => Some(serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": id_val,
                     "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": text
-                            }
-                        ],
+                        "content": content_blocks,
                         "isError": false
                     }
                 })),
@@ -4499,6 +5611,52 @@ pub fn resolve_mcp_close_session(
     Ok(inbound_state.resolve_close_session(&request_id, result))
 }
 
+/// Immediately revokes MCP GUI control lease(s) and rejects pending GUI approvals (Emergency Stop).
+#[tauri::command]
+pub fn revoke_mcp_gui_control(
+    app: AppHandle,
+    inbound_state: State<'_, InboundMcpServerManager>,
+    session_id: Option<String>,
+) -> Result<bool, String> {
+    let revoked_ids = if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let had = inbound_state.revoke_gui_lease(sid);
+        if had { vec![sid.to_string()] } else { vec![sid.to_string()] }
+    } else {
+        inbound_state.revoke_all_gui_leases()
+    };
+
+    // Also reject any pending GUI approval requests
+    {
+        let mut waiters = inbound_state
+            .approval_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let gui_keys: Vec<String> = waiters
+            .keys()
+            .filter(|k| k.starts_with("mcp-gui-"))
+            .cloned()
+            .collect();
+        for k in gui_keys {
+            if let Some(tx) = waiters.remove(&k) {
+                let _ = tx.send(false);
+            }
+        }
+    }
+
+    for sid in &revoked_ids {
+        let _ = app.emit(
+            "mcp-gui-control-state",
+            McpGuiControlStateEvent {
+                session_id: sid.clone(),
+                active: false,
+                expires_at_ms: 0,
+                client_hint: "operator_emergency_stop".to_string(),
+            },
+        );
+    }
+    Ok(!revoked_ids.is_empty())
+}
+
 fn clamp_mcp_exec_timeout_ms(raw: Option<u64>) -> u64 {
     raw.unwrap_or(30_000).clamp(2_000, 180_000)
 }
@@ -4643,6 +5801,11 @@ mod tests {
             "probe_switch_cli_help",
             "search_ops_knowledge_base",
             "read_ops_knowledge_doc",
+            "open_remote_desktop",
+            "capture_remote_screen",
+            "send_remote_gui_action",
+            "list_scheduled_tasks",
+            "trigger_scheduled_task",
         ] {
             assert!(
                 names.contains(&required),
@@ -4650,7 +5813,7 @@ mod tests {
                 required
             );
         }
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 24);
     }
 
     #[test]
@@ -5017,5 +6180,43 @@ mod tests {
         assert!(!ws.pane_snapshots.contains_key("active-1"));
         assert_eq!(ws.sessions.len(), 1);
         assert_eq!(ws.sessions[0].id, "saved-1");
+    }
+
+    #[test]
+    fn test_gui_coordinate_normalization_and_key_mapping() {
+        assert_eq!(resolve_gui_coordinates(500.0, 500.0, 1920, 1080, "normalized_1000"), (960, 540));
+        assert_eq!(resolve_gui_coordinates(1000.0, 1000.0, 1920, 1080, "normalized_1000"), (1919, 1079));
+        assert_eq!(resolve_gui_coordinates(2500.0, -10.0, 1920, 1080, "remote_pixels"), (1919, 0));
+
+        assert_eq!(crate::rdp_embed::map_key_name_to_at_scancode("Win"), Some((0x5B, true)));
+        assert_eq!(crate::rdp_embed::map_key_name_to_at_scancode("Enter"), Some((0x1C, false)));
+        assert_eq!(crate::rdp_embed::ascii_char_to_at_scancode('A'), Some((0x1E, false, true)));
+        assert_eq!(crate::rdp_embed::ascii_char_to_at_scancode('a'), Some((0x1E, false, false)));
+
+        assert_eq!(crate::graphical::map_key_name_to_x11_keysym("Ctrl"), Some(0xFFE3));
+        assert_eq!(crate::graphical::map_key_name_to_x11_keysym("Enter"), Some(0xFF0D));
+        assert_eq!(crate::graphical::map_key_name_to_x11_keysym("a"), Some(b'a' as u32));
+    }
+
+    #[test]
+    fn test_gui_png_encode_crop_downscale_and_lease_lifecycle() {
+        // 4x4 synthetic RGBA framebuffer
+        let rgba = vec![0x42u8; 4 * 4 * 4];
+        let (cw, ch, cropped) = crate::graphical::crop_rgba_region(4, 4, &rgba, 1, 1, 2, 2).unwrap();
+        assert_eq!((cw, ch), (2, 2));
+        let (dw, dh, scaled) = crate::graphical::downscale_rgba_if_needed(4, 4, &rgba, 2);
+        assert_eq!((dw, dh), (2, 2));
+        let png = crate::graphical::encode_rgba_to_png_bytes(dw, dh, &scaled).unwrap();
+        assert_eq!(&png[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(cropped.len(), 2 * 2 * 4);
+
+        let mgr = InboundMcpServerManager::new();
+        assert!(mgr.has_active_gui_lease("rdp-1").is_none());
+        let exp = mgr.grant_gui_lease("rdp-1", 5);
+        assert!(exp > now_epoch_ms());
+        assert!(mgr.has_active_gui_lease("rdp-1").is_some());
+        assert_eq!(mgr.active_gui_leases_count(), 1);
+        assert!(mgr.revoke_gui_lease("rdp-1"));
+        assert!(mgr.has_active_gui_lease("rdp-1").is_none());
     }
 }

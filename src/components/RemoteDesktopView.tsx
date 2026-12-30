@@ -281,6 +281,59 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
   const [rdpCapturing, setRdpCapturing] = useState<boolean>(false);
   const [rdpSaveDialogOpen, setRdpSaveDialogOpen] = useState<boolean>(false);
   const [rdpToast, setRdpToast] = useState<string | null>(null);
+  const [mcpGuiLease, setMcpGuiLease] = useState<{
+    active: boolean;
+    expiresAtMs: number;
+    clientHint: string;
+  } | null>(null);
+
+  useEffect(() => {
+    let unlisten: UnlistenFn | null = null;
+    let active = true;
+    listen<{ session_id: string; active: boolean; expires_at_ms: number; client_hint: string }>(
+      'mcp-gui-control-state',
+      (evt) => {
+        if (!active || !evt.payload || evt.payload.session_id !== session.id) return;
+        if (evt.payload.active) {
+          setMcpGuiLease({
+            active: true,
+            expiresAtMs: evt.payload.expires_at_ms,
+            clientHint: evt.payload.client_hint || 'MCP Agent',
+          });
+        } else {
+          setMcpGuiLease(null);
+        }
+      }
+    )
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(ignoreNonFatal('RemoteDesktopView'));
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [session.id]);
+
+  useEffect(() => {
+    if (!mcpGuiLease?.active || !mcpGuiLease.expiresAtMs) return;
+    const remaining = mcpGuiLease.expiresAtMs - Date.now();
+    if (remaining <= 0) {
+      setMcpGuiLease(null);
+      return;
+    }
+    if (remaining > 2_147_483_647) return;
+    const timer = window.setTimeout(() => setMcpGuiLease(null), remaining + 200);
+    return () => window.clearTimeout(timer);
+  }, [mcpGuiLease]);
+
+  const handleEmergencyStopMcpGui = () => {
+    setMcpGuiLease(null);
+    invoke('revoke_mcp_gui_control', { sessionId: session.id }).catch(
+      ignoreNonFatal('RemoteDesktopView')
+    );
+  };
 
   // Hybrid Render Mode & Local RFC 6455 WS-to-TCP Bridge state (RDP & SPICE)
   const [hybridMode, setHybridMode] = useState<'native' | 'web'>(
@@ -2164,6 +2217,25 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
           </div>
         </div>
 
+        {mcpGuiLease?.active && (
+          <div className="h-8 px-3 bg-rose-950/90 border-b border-rose-500/50 flex items-center justify-between gap-2 text-xs text-rose-100 shrink-0 select-none">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-rose-400 animate-pulse shrink-0" />
+              <Bot className="w-3.5 h-3.5 text-rose-300 shrink-0" />
+              <span className="truncate font-medium">
+                {t('mcp_gui_active_banner').replace('{client}', mcpGuiLease.clientHint)}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleEmergencyStopMcpGui}
+              className="px-2.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold cursor-pointer shrink-0 transition-colors"
+            >
+              {t('mcp_gui_emergency_stop')}
+            </button>
+          </div>
+        )}
+
         {/* Interactive Framebuffer Viewport */}
         <div
           ref={vncViewportRef}
@@ -2686,6 +2758,25 @@ const VncRdpDesktopView: React.FC<RemoteDesktopViewProps> = ({
             )}
           </div>
         </div>
+
+        {mcpGuiLease?.active && (
+          <div className="h-8 px-3 bg-rose-950/90 border-b border-rose-500/50 flex items-center justify-between gap-2 text-xs text-rose-100 shrink-0 select-none">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-rose-400 animate-pulse shrink-0" />
+              <Bot className="w-3.5 h-3.5 text-rose-300 shrink-0" />
+              <span className="truncate font-medium">
+                {t('mcp_gui_active_banner').replace('{client}', mcpGuiLease.clientHint)}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleEmergencyStopMcpGui}
+              className="px-2.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold cursor-pointer shrink-0 transition-colors"
+            >
+              {t('mcp_gui_emergency_stop')}
+            </button>
+          </div>
+        )}
 
         {/* Full-bleed Native Embedded RDP Viewport */}
         <div
