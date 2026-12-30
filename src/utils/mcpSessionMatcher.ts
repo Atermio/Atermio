@@ -7,6 +7,7 @@ export interface McpOpenSessionRequestPayload {
   port?: number | null;
   force_new_tab?: boolean;
   focus?: boolean;
+  allow_graphical?: boolean;
 }
 
 export interface McpOpenSessionResponsePayload {
@@ -38,9 +39,14 @@ export type McpCloseSessionMatch =
   | { kind: 'error'; message: string };
 
 const CLI_SESSION_TYPES = new Set(['local', 'ssh', 'telnet', 'serial']);
+const GRAPHICAL_MCP_SESSION_TYPES = new Set(['rdp', 'vnc']);
 
-function isCliSessionType(type: string | undefined): boolean {
-  return Boolean(type && CLI_SESSION_TYPES.has(type));
+function isAllowedSessionType(type: string | undefined, allowGraphical: boolean): boolean {
+  if (!type) return false;
+  if (allowGraphical) {
+    return GRAPHICAL_MCP_SESSION_TYPES.has(type);
+  }
+  return CLI_SESSION_TYPES.has(type);
 }
 
 function matchesUserAndPort(
@@ -196,6 +202,7 @@ export function matchMcpOpenSessionTarget(params: {
   user?: string | null;
   port?: number | null;
   forceNewTab?: boolean;
+  allowGraphical?: boolean;
 }): McpOpenSessionMatch {
   const rawTarget = (params.target || '').trim();
   if (!rawTarget) {
@@ -206,9 +213,11 @@ export function matchMcpOpenSessionTarget(params: {
   }
   const targetLower = rawTarget.toLowerCase();
   const forceNewTab = Boolean(params.forceNewTab);
+  const allowGraphical = Boolean(params.allowGraphical);
+  const kindLabel = allowGraphical ? 'RDP/VNC graphical' : 'CLI';
 
-  // Explicit Local Shell request
-  if (targetLower === 'local' || targetLower === 'local-shell') {
+  // Explicit Local Shell request (CLI mode only)
+  if (!allowGraphical && (targetLower === 'local' || targetLower === 'local-shell')) {
     if (!forceNewTab) {
       const existingLocal = params.activeSessions.find((s) => s.type === 'local');
       if (existingLocal) {
@@ -218,18 +227,18 @@ export function matchMcpOpenSessionTarget(params: {
     return { kind: 'create_local' };
   }
 
-  // 1. Reuse an already-open CLI tab when forceNewTab is false
+  // 1. Reuse an already-open tab when forceNewTab is false
   if (!forceNewTab) {
     const openCandidates: Array<{ item: Session; score: number }> = [];
     for (const s of params.activeSessions) {
-      if (!isCliSessionType(s.type)) continue;
+      if (!isAllowedSessionType(s.type, allowGraphical)) continue;
       if (!matchesUserAndPort(s, params.user, params.port)) continue;
       const score = matchesTargetExact(s, targetLower);
       if (score > 0) {
         openCandidates.push({ item: s, score });
       }
     }
-    const openPicked = pickUniqueTopScored(openCandidates, rawTarget, 'open CLI tabs');
+    const openPicked = pickUniqueTopScored(openCandidates, rawTarget, `open ${kindLabel} tabs`);
     if (openPicked.kind === 'ambiguous') {
       return { kind: 'error', message: openPicked.message };
     }
@@ -238,17 +247,17 @@ export function matchMcpOpenSessionTarget(params: {
     }
   }
 
-  // 2. Match saved CLI sessions by exact ID / name / host / serialPort
+  // 2. Match saved sessions by exact ID / name / host / serialPort
   const savedCandidates: Array<{ item: SavedSession; score: number }> = [];
   for (const s of params.savedSessions) {
-    if (!isCliSessionType(s.type)) continue;
+    if (!isAllowedSessionType(s.type, allowGraphical)) continue;
     if (!matchesUserAndPort(s, params.user, params.port)) continue;
     const score = matchesTargetExact(s, targetLower);
     if (score > 0) {
       savedCandidates.push({ item: s, score });
     }
   }
-  const savedPicked = pickUniqueTopScored(savedCandidates, rawTarget, 'saved CLI sessions');
+  const savedPicked = pickUniqueTopScored(savedCandidates, rawTarget, `saved ${kindLabel} sessions`);
   if (savedPicked.kind === 'ambiguous') {
     return { kind: 'error', message: savedPicked.message };
   }
@@ -256,9 +265,9 @@ export function matchMcpOpenSessionTarget(params: {
     return { kind: 'open_saved', saved: savedPicked.item };
   }
 
-  // 3. Unique case-insensitive substring fallback on saved CLI sessions
+  // 3. Unique case-insensitive substring fallback on saved sessions
   const partialMatches = params.savedSessions.filter((s) => {
-    if (!isCliSessionType(s.type)) return false;
+    if (!isAllowedSessionType(s.type, allowGraphical)) return false;
     if (!matchesUserAndPort(s, params.user, params.port)) return false;
     const nameLower = (s.name || '').trim().toLowerCase();
     const hostLower = (s.host || '').trim().toLowerCase();
@@ -274,24 +283,26 @@ export function matchMcpOpenSessionTarget(params: {
       .join(', ');
     return {
       kind: 'error',
-      message: `Target '${rawTarget}' matched multiple saved CLI sessions (${names}). Pass exact session_id, name, or disambiguate with user/port.`,
+      message: `Target '${rawTarget}' matched multiple saved ${kindLabel} sessions (${names}). Pass exact session_id, name, or disambiguate with user/port.`,
     };
   }
 
-  // 4. Explain clearly if target matched a graphical / SFTP-only saved session
-  const nonCliMatch = params.savedSessions.find(
-    (s) => !isCliSessionType(s.type) && matchesTargetExact(s, targetLower) > 0
+  // 4. Explain clearly if target matched a different protocol category
+  const otherTypeMatch = params.savedSessions.find(
+    (s) => !isAllowedSessionType(s.type, allowGraphical) && matchesTargetExact(s, targetLower) > 0
   );
-  if (nonCliMatch) {
+  if (otherTypeMatch) {
     return {
       kind: 'error',
-      message: `Matched saved session '${nonCliMatch.name}' has type '${nonCliMatch.type}', which is not a CLI terminal session (only local/ssh/telnet/serial are supported).`,
+      message: allowGraphical
+        ? `Matched saved session '${otherTypeMatch.name}' has type '${otherTypeMatch.type}', which is not a supported graphical remote desktop session (only rdp/vnc are supported by open_remote_desktop).`
+        : `Matched saved session '${otherTypeMatch.name}' has type '${otherTypeMatch.type}', which is not a CLI terminal session (use open_remote_desktop for rdp/vnc, or open_terminal_session for local/ssh/telnet/serial).`,
     };
   }
 
   return {
     kind: 'error',
-    message: `No saved or open CLI session matched '${rawTarget}'. Call list_terminal_sessions first to inspect available hosts.`,
+    message: `No saved or open ${kindLabel} session matched '${rawTarget}'. Call list_terminal_sessions first to inspect available hosts.`,
   };
 }
 

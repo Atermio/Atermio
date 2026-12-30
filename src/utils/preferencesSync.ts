@@ -69,6 +69,16 @@ export interface PortablePreferences {
   copilotWidth?: number;
   sessionManagerView?: string;
   tabWidthMode?: string;
+  telemetryPrimaryIps?: Record<string, string>;
+  inboundMcpPolicy?: {
+    enabled: boolean;
+    port: number;
+    require_auth: boolean;
+    skip_approval: boolean;
+    allow_gui_observe: boolean;
+    allow_gui_control: boolean;
+    gui_lease_minutes: number;
+  };
   splitLayout?: {
     colRatio?: string;
     rowRatio?: string;
@@ -187,6 +197,30 @@ export function collectPortablePreferences(): PortablePreferences {
   const dynamicInteractiveCommands = readJsonPref<string[]>('atermio_dynamic_interactive_commands');
   const pinnedSnippetIds = readJsonPref<string[]>('atermio_pinned_snippet_ids');
   const snippetTitleOverrides = readJsonPref<Record<string, string>>('atermio_snippet_title_overrides');
+  const telemetryPrimaryIps = readJsonPref<Record<string, string>>('atermio_telemetry_primary_ips');
+  const rawInboundMcp = readJsonPref<Record<string, unknown>>('atermio_inbound_mcp_config');
+  const inboundMcpPolicy = isPlainObject(rawInboundMcp)
+    ? {
+        enabled: Boolean(rawInboundMcp.enabled),
+        port:
+          typeof rawInboundMcp.port === 'number' &&
+          rawInboundMcp.port >= 1024 &&
+          rawInboundMcp.port <= 65535
+            ? Math.floor(rawInboundMcp.port)
+            : 17380,
+        require_auth:
+          typeof rawInboundMcp.require_auth === 'boolean' ? rawInboundMcp.require_auth : true,
+        skip_approval: Boolean(rawInboundMcp.skip_approval),
+        allow_gui_observe: Boolean(rawInboundMcp.allow_gui_observe),
+        allow_gui_control: Boolean(rawInboundMcp.allow_gui_control),
+        gui_lease_minutes:
+          typeof rawInboundMcp.gui_lease_minutes === 'number' &&
+          rawInboundMcp.gui_lease_minutes >= 0 &&
+          rawInboundMcp.gui_lease_minutes <= 60
+            ? Math.floor(rawInboundMcp.gui_lease_minutes)
+            : 5,
+      }
+    : undefined;
 
   const rawTheme = readRawString('atermio_theme');
   const prefs: PortablePreferences = {
@@ -236,6 +270,8 @@ export function collectPortablePreferences(): PortablePreferences {
     copilotWidth: readNumberPref('atermio_copilot_width'),
     sessionManagerView: readRawString('atermio_session_manager_view'),
     tabWidthMode: readRawString('atermio_tab_width_mode'),
+    telemetryPrimaryIps: isPlainObject(telemetryPrimaryIps) ? telemetryPrimaryIps : undefined,
+    inboundMcpPolicy,
     splitLayout: Object.keys(splitLayout).length > 0 ? splitLayout : undefined,
   };
 
@@ -313,6 +349,25 @@ export function mergePortablePreferences(
     merged.splitLayout = {
       ...(isPlainObject(remote?.splitLayout) ? remote?.splitLayout : {}),
       ...(isPlainObject(local?.splitLayout) ? local?.splitLayout : {}),
+    };
+  }
+  if (isPlainObject(remote?.telemetryPrimaryIps) || isPlainObject(local?.telemetryPrimaryIps)) {
+    merged.telemetryPrimaryIps = {
+      ...(isPlainObject(remote?.telemetryPrimaryIps) ? remote?.telemetryPrimaryIps : {}),
+      ...(isPlainObject(local?.telemetryPrimaryIps) ? local?.telemetryPrimaryIps : {}),
+    };
+  }
+  if (isPlainObject(remote?.inboundMcpPolicy) || isPlainObject(local?.inboundMcpPolicy)) {
+    merged.inboundMcpPolicy = {
+      enabled: false,
+      port: 17380,
+      require_auth: true,
+      skip_approval: false,
+      allow_gui_observe: false,
+      allow_gui_control: false,
+      gui_lease_minutes: 5,
+      ...(isPlainObject(remote?.inboundMcpPolicy) ? remote.inboundMcpPolicy : {}),
+      ...(isPlainObject(local?.inboundMcpPolicy) ? local.inboundMcpPolicy : {}),
     };
   }
 
@@ -495,6 +550,44 @@ export function applyPortablePreferences(
   }
   if (typeof prefs.tabWidthMode === 'string' && prefs.tabWidthMode.trim()) {
     safeSet('atermio_tab_width_mode', prefs.tabWidthMode);
+  }
+  if (isPlainObject(prefs.telemetryPrimaryIps)) {
+    const cur =
+      mode === 'merge'
+        ? readJsonPref<Record<string, string>>('atermio_telemetry_primary_ips') || {}
+        : {};
+    safeSet('atermio_telemetry_primary_ips', JSON.stringify({ ...cur, ...prefs.telemetryPrimaryIps }));
+  }
+  if (isPlainObject(prefs.inboundMcpPolicy)) {
+    // Preserve this device's existing encrypted bearer_token while syncing portable MCP policy switches
+    const existing = readJsonPref<Record<string, unknown>>('atermio_inbound_mcp_config') || {};
+    const mergedMcp = {
+      ...existing,
+      enabled: Boolean(prefs.inboundMcpPolicy.enabled),
+      port:
+        typeof prefs.inboundMcpPolicy.port === 'number' &&
+        prefs.inboundMcpPolicy.port >= 1024 &&
+        prefs.inboundMcpPolicy.port <= 65535
+          ? Math.floor(prefs.inboundMcpPolicy.port)
+          : typeof existing.port === 'number'
+          ? existing.port
+          : 17380,
+      require_auth:
+        typeof prefs.inboundMcpPolicy.require_auth === 'boolean'
+          ? prefs.inboundMcpPolicy.require_auth
+          : true,
+      skip_approval: Boolean(prefs.inboundMcpPolicy.skip_approval),
+      allow_gui_observe: Boolean(prefs.inboundMcpPolicy.allow_gui_observe),
+      allow_gui_control: Boolean(prefs.inboundMcpPolicy.allow_gui_control),
+      gui_lease_minutes:
+        typeof prefs.inboundMcpPolicy.gui_lease_minutes === 'number'
+          ? Math.max(0, Math.min(60, Math.floor(prefs.inboundMcpPolicy.gui_lease_minutes)))
+          : 5,
+    };
+    safeSet('atermio_inbound_mcp_config', JSON.stringify(mergedMcp));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('atermio_inbound_mcp_updated'));
+    }
   }
   if (isPlainObject(prefs.splitLayout)) {
     const sl = prefs.splitLayout;

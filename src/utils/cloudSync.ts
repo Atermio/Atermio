@@ -31,6 +31,14 @@ import { getKbConfig, getSavedMcpServers, saveKbConfig, saveMcpServers } from '.
 import { getSavedJumpServers, saveJumpServers } from './bastionStorage';
 import { getHubSources, saveHubSources } from './hubStorage';
 import {
+  getEmailNotifyConfig,
+  getReportTemplates,
+  getScheduledTasks,
+  saveCustomReportTemplates,
+  saveEmailNotifyConfig,
+  saveScheduledTasks,
+} from './scheduledTasks';
+import {
   exportManagedSshKeysPortable,
   exportTotpPortable,
   importManagedSshKeysPortable,
@@ -258,6 +266,7 @@ export function getDefaultCloudSyncConfig(): CloudSyncConfig {
       managedKeys: true,
       bastionProviders: true,
       hubSources: true,
+      scheduledTasks: true,
     },
     deviceId: getOrCreateDeviceId(),
     profiles: {
@@ -442,6 +451,12 @@ export function collectScopedSnapshotData(scope: CloudSyncScope): CloudSnapshotD
     ? collectPortableAiConfig(false)
     : { aiConfig: undefined, aiProviderProfiles: undefined };
 
+  const includeSched = scope.scheduledTasks !== false;
+  const scheduledTasks = includeSched ? getScheduledTasks() : [];
+  const customTemplates = includeSched ? getReportTemplates().filter((tp) => !tp.builtin) : [];
+  const emailNotifyConfig = includeSched ? getEmailNotifyConfig(false) : undefined;
+  const hasEmailCfg = Boolean(emailNotifyConfig && (emailNotifyConfig.smtpHost || emailNotifyConfig.enabled));
+
   return {
     sessions,
     groups,
@@ -451,6 +466,9 @@ export function collectScopedSnapshotData(scope: CloudSyncScope): CloudSnapshotD
     mcpServers,
     bastionProviders: scope.bastionProviders !== false ? getSavedJumpServers() : undefined,
     hubSources: scope.hubSources !== false ? getHubSources() : undefined,
+    scheduledTasks: scheduledTasks.length > 0 ? scheduledTasks : undefined,
+    reportTemplates: customTemplates.length > 0 ? customTemplates : undefined,
+    emailNotifyConfig: hasEmailCfg ? emailNotifyConfig : undefined,
     preferences,
     aiConfig,
     aiProviderProfiles,
@@ -477,10 +495,16 @@ export async function collectScopedSnapshotDataAsync(
   const { aiConfig, aiProviderProfiles } = scope.preferences
     ? collectPortableAiConfig(true)
     : { aiConfig: undefined, aiProviderProfiles: undefined };
+  const emailWithSecret =
+    scope.scheduledTasks !== false ? getEmailNotifyConfig(true) : undefined;
+  const hasEmailWithSecret = Boolean(
+    emailWithSecret && (emailWithSecret.smtpHost || emailWithSecret.enabled)
+  );
   return {
     ...base,
     totpEntries: totpEntries.length > 0 ? totpEntries : undefined,
     managedKeys: managedKeys.length > 0 ? managedKeys : undefined,
+    emailNotifyConfig: hasEmailWithSecret ? emailWithSecret : base.emailNotifyConfig,
     aiConfig,
     aiProviderProfiles,
   };
@@ -531,6 +555,9 @@ export function applyScopedSnapshotData(
     managedKeys: scope.managedKeys !== false ? snapshot.managedKeys : undefined,
     bastionProviders: scope.bastionProviders !== false ? snapshot.bastionProviders : undefined,
     hubSources: scope.hubSources !== false ? snapshot.hubSources : undefined,
+    scheduledTasks: scope.scheduledTasks !== false ? snapshot.scheduledTasks : undefined,
+    reportTemplates: scope.scheduledTasks !== false ? snapshot.reportTemplates : undefined,
+    emailNotifyConfig: scope.scheduledTasks !== false ? snapshot.emailNotifyConfig : undefined,
     preferences: scope.preferences ? snapshot.preferences : undefined,
     aiConfig: scope.preferences ? snapshot.aiConfig : undefined,
     aiProviderProfiles: scope.preferences ? snapshot.aiProviderProfiles : undefined,
@@ -590,6 +617,32 @@ export function mergeCloudSnapshots(
   for (const h of remote.hubSources || []) hubMap.set(h.id, h);
   for (const h of local.hubSources || []) hubMap.set(h.id, h);
 
+  const taskMap = new Map<string, NonNullable<CloudSnapshotData['scheduledTasks']>[number]>();
+  for (const t of remote.scheduledTasks || []) taskMap.set(t.id, t);
+  for (const t of local.scheduledTasks || []) {
+    const ex = taskMap.get(t.id);
+    if (!ex || (t.updatedAtMs || 0) >= (ex.updatedAtMs || 0)) taskMap.set(t.id, t);
+  }
+
+  const tplMap = new Map<string, NonNullable<CloudSnapshotData['reportTemplates']>[number]>();
+  for (const tp of remote.reportTemplates || []) if (!tp.builtin) tplMap.set(tp.id, tp);
+  for (const tp of local.reportTemplates || []) {
+    if (tp.builtin) continue;
+    const ex = tplMap.get(tp.id);
+    if (!ex || (tp.updatedAtMs || 0) >= (ex.updatedAtMs || 0)) tplMap.set(tp.id, tp);
+  }
+
+  const mergedEmailConfig =
+    local.emailNotifyConfig || remote.emailNotifyConfig
+      ? {
+          ...(remote.emailNotifyConfig || {}),
+          ...(local.emailNotifyConfig || {}),
+          password: local.emailNotifyConfig?.password
+            ? local.emailNotifyConfig.password
+            : remote.emailNotifyConfig?.password || '',
+        }
+      : undefined;
+
   const mergedKb: KbConfig | undefined =
     local.kbConfig || remote.kbConfig
       ? {
@@ -643,6 +696,9 @@ export function mergeCloudSnapshots(
     managedKeys: keyMap.size > 0 ? Array.from(keyMap.values()) : undefined,
     bastionProviders: bastionMap.size > 0 ? Array.from(bastionMap.values()) : undefined,
     hubSources: hubMap.size > 0 ? Array.from(hubMap.values()) : undefined,
+    scheduledTasks: taskMap.size > 0 ? Array.from(taskMap.values()) : undefined,
+    reportTemplates: tplMap.size > 0 ? Array.from(tplMap.values()) : undefined,
+    emailNotifyConfig: mergedEmailConfig as CloudSnapshotData['emailNotifyConfig'],
     preferences: mergedPreferences,
     aiConfig: mergedAiConfig as CloudSnapshotData['aiConfig'],
     aiProviderProfiles: mergedAiProfiles,
@@ -959,6 +1015,17 @@ export async function resolveCloudSyncConflict(
   }
   if (config.scope.hubSources !== false && merged.hubSources) {
     saveHubSources(merged.hubSources);
+  }
+  if (config.scope.scheduledTasks !== false) {
+    if (merged.scheduledTasks) {
+      saveScheduledTasks(merged.scheduledTasks);
+    }
+    if (merged.reportTemplates) {
+      saveCustomReportTemplates(merged.reportTemplates);
+    }
+    if (merged.emailNotifyConfig) {
+      saveEmailNotifyConfig(merged.emailNotifyConfig);
+    }
   }
   if (config.scope.totpEntries !== false && merged.totpEntries?.length) {
     await importTotpPortable(merged.totpEntries, true).catch((err) =>

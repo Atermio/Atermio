@@ -101,6 +101,9 @@ function writePreferredPrimaryIp(prefKey: string, ip: string): void {
     }
     map[prefKey] = ip;
     localStorage.setItem(PRIMARY_IP_STORAGE_KEY, JSON.stringify(map));
+    import('../utils/preferencesSync')
+      .then(({ schedulePreferencesMirrorSync }) => schedulePreferencesMirrorSync())
+      .catch(() => {});
   } catch {
     // Ignore storage write errors in restricted environments
   }

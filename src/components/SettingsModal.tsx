@@ -2493,6 +2493,72 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
 
+                <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-cyan-300">
+                      {t('mcp_gui_section_title')}
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      {t('mcp_gui_section_hint')}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-col gap-1.5">
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(inboundMcpConfig.allow_gui_observe)}
+                          onChange={(e) =>
+                            applyInboundMcpConfig({
+                              ...inboundMcpConfig,
+                              allow_gui_observe: e.target.checked,
+                            })
+                          }
+                          className="w-3.5 h-3.5 rounded text-cyan-500 bg-slate-800 border-slate-700 cursor-pointer"
+                        />
+                        <span>{t('mcp_gui_allow_observe')}</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-200/90 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(inboundMcpConfig.allow_gui_control)}
+                          onChange={(e) =>
+                            applyInboundMcpConfig({
+                              ...inboundMcpConfig,
+                              allow_gui_control: e.target.checked,
+                              allow_gui_observe: e.target.checked
+                                ? true
+                                : Boolean(inboundMcpConfig.allow_gui_observe),
+                            })
+                          }
+                          className="w-3.5 h-3.5 rounded text-amber-500 bg-slate-800 border-slate-700 cursor-pointer"
+                        />
+                        <span>{t('mcp_gui_allow_control')}</span>
+                      </label>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-300">
+                      <span className="text-slate-400">{t('mcp_gui_lease_label')}</span>
+                      <select
+                        value={inboundMcpConfig.gui_lease_minutes ?? 5}
+                        onChange={(e) =>
+                          applyInboundMcpConfig({
+                            ...inboundMcpConfig,
+                            gui_lease_minutes: Number(e.target.value),
+                          })
+                        }
+                        className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-[11px] text-slate-200 cursor-pointer"
+                      >
+                        <option value={0}>{t('mcp_gui_lease_per_action')}</option>
+                        <option value={5}>{t('mcp_gui_lease_5m')}</option>
+                        <option value={15}>{t('mcp_gui_lease_15m')}</option>
+                        <option value={30}>{t('mcp_gui_lease_30m')}</option>
+                        <option value={-1}>{t('mcp_gui_lease_unlimited')}</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
                 <div className="text-[10px] text-sky-300/90 bg-sky-500/10 border border-sky-500/20 rounded-lg px-2.5 py-1.5 font-mono">
                   {t('mcp_inbound_tools_badge')}
                 </div>

@@ -20,6 +20,7 @@ pub mod recorder;
 pub mod remote;
 pub mod remote_key_hook;
 pub mod repl_dialect;
+pub mod scheduler;
 pub mod session_import;
 pub mod session_logs;
 pub mod sftp_client;
@@ -2838,6 +2839,8 @@ pub fn run() {
     let serial_manager = RawSerialManager::new();
     let graphical_manager = GraphicalSessionManager::new();
     let rdp_embed_manager = rdp_embed::EmbeddedRdpManager::new();
+    let scheduler_manager = scheduler::SchedulerManager::new();
+    let scheduler_manager_for_setup = scheduler_manager.clone();
     let remote_key_hook_manager = remote_key_hook::RemoteKeyHookManager::new();
     let x11_manager = X11ServerManager::new();
 
@@ -3235,6 +3238,8 @@ pub fn run() {
                     }
                 }
             });
+            let sched_for_setup = scheduler_manager_for_setup;
+            sched_for_setup.start_background_loop(app.handle().clone());
             Ok(())
         })
         .manage(pty_manager)
@@ -3247,6 +3252,7 @@ pub fn run() {
         .manage(remote_key_hook_manager)
         .manage(x11_manager)
         .manage(mcp::InboundMcpServerManager::new())
+        .manage(scheduler_manager)
         .manage(file_manager::FileManagerState::new())
         .manage(ssh_config::SshConfigWatcherState::new())
         .manage(toolbox::ToolboxManager::new())
@@ -3327,6 +3333,15 @@ pub fn run() {
             mcp::resolve_mcp_inbound_approval,
             mcp::resolve_mcp_open_session,
             mcp::resolve_mcp_close_session,
+            mcp::revoke_mcp_gui_control,
+            scheduler::sync_scheduler_state,
+            scheduler::run_scheduled_task_now,
+            scheduler::list_scheduled_task_runs,
+            scheduler::delete_scheduled_task_runs,
+            scheduler::compute_scheduled_task_auth_hash,
+            scheduler::compute_scheduled_remediation_hash,
+            scheduler::test_email_notification,
+            scheduler::execute_proposed_remediation,
             execute_system_command,
             cancel_system_command,
             get_tab_completions,

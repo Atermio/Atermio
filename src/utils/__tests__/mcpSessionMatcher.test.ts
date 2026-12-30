@@ -302,4 +302,23 @@ describe('matchMcpOpenSessionTarget', () => {
     });
     expect(notOpen.kind).toBe('error');
   });
+
+  it('matches RDP and VNC sessions when allowGraphical is true while keeping CLI tools separate', () => {
+    const rdpMatch = matchMcpOpenSessionTarget({
+      activeSessions: openSessions,
+      savedSessions,
+      target: '10.0.3.50',
+      allowGraphical: true,
+    });
+    expect(rdpMatch).toEqual({ kind: 'open_saved', saved: savedSessions[3] });
+
+    // SSH host is rejected under allowGraphical=true
+    const sshUnderGui = matchMcpOpenSessionTarget({
+      activeSessions: openSessions,
+      savedSessions,
+      target: '10.0.2.210',
+      allowGraphical: true,
+    });
+    expect(sshUnderGui.kind).toBe('error');
+  });
 });

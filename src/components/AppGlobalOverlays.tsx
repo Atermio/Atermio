@@ -301,6 +301,7 @@ export const AppGlobalOverlays: React.FC<AppGlobalOverlaysProps> = ({
 
       {(mcpInboundApprovals.length > 0 || mcpBackgroundToasts.length > 0) && (
         <div
+          data-rdp-obscure="true"
           className={`fixed bottom-4 right-4 ${Z_LAYER.TOAST} flex flex-col gap-2.5 w-[420px] max-w-[92vw]`}
         >
           {mcpBackgroundToasts.map((toast) => (

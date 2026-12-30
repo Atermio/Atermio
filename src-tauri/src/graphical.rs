@@ -2824,6 +2824,45 @@ impl GraphicalSessionManager {
         })
     }
 
+    pub fn has_vnc_session(&self, session_id: &str) -> bool {
+        self.vnc_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(session_id)
+    }
+
+    pub fn get_vnc_dimensions(&self, session_id: &str) -> Option<(u32, u32)> {
+        let fb_arc = {
+            let guard = self.vnc_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&guard.get(session_id)?.fb_state)
+        };
+        let st = fb_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if st.width > 0 && st.height > 0 {
+            Some((st.width as u32, st.height as u32))
+        } else {
+            None
+        }
+    }
+
+    pub fn capture_vnc_rgba(&self, session_id: &str) -> Result<(u32, u32, Vec<u8>), String> {
+        let fb_arc = {
+            let guard = self.vnc_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let h = guard
+                .get(session_id)
+                .ok_or_else(|| "VNC session is not connected".to_string())?;
+            Arc::clone(&h.fb_state)
+        };
+        let st = fb_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if st.width == 0 || st.height == 0 || st.rgba.is_empty() {
+            return Err("VNC framebuffer is not ready yet".to_string());
+        }
+        let expected = (st.width as usize) * (st.height as usize) * 4;
+        if st.rgba.len() < expected {
+            return Err("VNC framebuffer is incomplete".to_string());
+        }
+        Ok((st.width as u32, st.height as u32, st.rgba[..expected].to_vec()))
+    }
+
     pub fn send_vnc_pointer(
         &self,
         session_id: &str,
@@ -3653,6 +3692,177 @@ fn find_spice_remote_viewer() -> Option<String> {
         "/usr/local/bin/remote-viewer",
         "/usr/bin/remote-viewer",
     ])
+}
+
+pub fn encode_rgba_to_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "Image dimensions overflow".to_string())?;
+    if width == 0 || height == 0 || rgba.len() < expected {
+        return Err("Invalid RGBA buffer for PNG encoding".to_string());
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        let c = crc32(&out[start..]);
+        out.extend_from_slice(&c.to_be_bytes());
+    }
+
+    let row_bytes = (width as usize) * 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        raw.push(0); // Filter type 0 (None)
+        let start = y * row_bytes;
+        raw.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw)
+        .map_err(|e| format!("PNG deflate write failed: {}", e))?;
+    let compressed = enc
+        .finish()
+        .map_err(|e| format!("PNG deflate finish failed: {}", e))?;
+
+    let mut png = Vec::with_capacity(64 + compressed.len());
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // Bit depth
+    ihdr[9] = 6; // Color type: RGBA
+    ihdr[10] = 0; // Compression
+    ihdr[11] = 0; // Filter
+    ihdr[12] = 0; // Interlace
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &compressed);
+    push_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
+}
+
+pub fn crop_rgba_region(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    x: u32,
+    y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if width == 0 || height == 0 || crop_w == 0 || crop_h == 0 {
+        return Err("Crop dimensions must be positive".to_string());
+    }
+    let rx = x.min(width.saturating_sub(1));
+    let ry = y.min(height.saturating_sub(1));
+    let rw = crop_w.min(width.saturating_sub(rx)).max(1);
+    let rh = crop_h.min(height.saturating_sub(ry)).max(1);
+    let mut out = Vec::with_capacity((rw as usize) * (rh as usize) * 4);
+    let stride = (width as usize) * 4;
+    let copy_len = (rw as usize) * 4;
+    for row in 0..(rh as usize) {
+        let src_off = ((ry as usize) + row) * stride + (rx as usize) * 4;
+        if src_off + copy_len <= rgba.len() {
+            out.extend_from_slice(&rgba[src_off..src_off + copy_len]);
+        }
+    }
+    Ok((rw, rh, out))
+}
+
+pub fn downscale_rgba_if_needed(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_width: u32,
+) -> (u32, u32, Vec<u8>) {
+    if width == 0 || height == 0 || max_width == 0 || width <= max_width {
+        return (width, height, rgba.to_vec());
+    }
+    let dst_w = max_width.max(1);
+    let dst_h = (((height as u64) * (dst_w as u64)) / (width as u64)).max(1) as u32;
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let src_stride = (width as usize) * 4;
+    for dy in 0..(dst_h as usize) {
+        let sy = ((dy as u64) * (height as u64) / (dst_h as u64)).min((height - 1) as u64) as usize;
+        for dx in 0..(dst_w as usize) {
+            let sx = ((dx as u64) * (width as u64) / (dst_w as u64)).min((width - 1) as u64) as usize;
+            let s_idx = sy * src_stride + sx * 4;
+            let d_idx = (dy * (dst_w as usize) + dx) * 4;
+            if s_idx + 4 <= rgba.len() {
+                out[d_idx..d_idx + 4].copy_from_slice(&rgba[s_idx..s_idx + 4]);
+            }
+        }
+    }
+    (dst_w, dst_h, out)
+}
+
+/// Maps human-readable key names (e.g. "Enter", "Ctrl", "Win", "F5", "a") to X11 RFB keysyms.
+pub fn map_key_name_to_x11_keysym(key: &str) -> Option<u32> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() == 1 {
+        let ch = trimmed.chars().next()?;
+        let code = ch as u32;
+        if (0x20..=0x7E).contains(&code) {
+            return Some(code);
+        }
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" | "lctrl" | "controlleft" => Some(0xFFE3),
+        "rctrl" | "controlright" => Some(0xFFE4),
+        "shift" | "lshift" | "shiftleft" => Some(0xFFE1),
+        "rshift" | "shiftright" => Some(0xFFE2),
+        "alt" | "lalt" | "altleft" | "option" => Some(0xFFE9),
+        "ralt" | "altright" => Some(0xFFEA),
+        "win" | "super" | "meta" | "cmd" | "command" | "lwin" | "metaleft" => Some(0xFFEB),
+        "rwin" | "metaright" => Some(0xFFEC),
+        "enter" | "return" => Some(0xFF0D),
+        "tab" => Some(0xFF09),
+        "esc" | "escape" => Some(0xFF1B),
+        "backspace" | "bs" => Some(0xFF08),
+        "delete" | "del" => Some(0xFFFF),
+        "insert" | "ins" => Some(0xFF63),
+        "space" => Some(0x0020),
+        "home" => Some(0xFF50),
+        "end" => Some(0xFF57),
+        "pageup" | "pgup" => Some(0xFF55),
+        "pagedown" | "pgdn" => Some(0xFF56),
+        "left" | "arrowleft" => Some(0xFF51),
+        "up" | "arrowup" => Some(0xFF52),
+        "right" | "arrowright" => Some(0xFF53),
+        "down" | "arrowdown" => Some(0xFF54),
+        "printscreen" | "prtsc" => Some(0xFF61),
+        "capslock" => Some(0xFFE5),
+        "f1" => Some(0xFFBE),
+        "f2" => Some(0xFFBF),
+        "f3" => Some(0xFFC0),
+        "f4" => Some(0xFFC1),
+        "f5" => Some(0xFFC2),
+        "f6" => Some(0xFFC3),
+        "f7" => Some(0xFFC4),
+        "f8" => Some(0xFFC5),
+        "f9" => Some(0xFFC6),
+        "f10" => Some(0xFFC7),
+        "f11" => Some(0xFFC8),
+        "f12" => Some(0xFFC9),
+        _ => None,
+    }
 }
 
 pub fn detect_graphical_clients() -> DetectedClients {

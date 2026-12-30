@@ -1057,6 +1057,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                         ['managedKeys', 'cloud_scope_managed_keys'],
                         ['bastionProviders', 'cloud_scope_bastion'],
                         ['hubSources', 'cloud_scope_hub'],
+                        ['scheduledTasks', 'cloud_scope_scheduled_tasks'],
                       ] as const
                     ).map(([key, labelKey]) => (
                       <label

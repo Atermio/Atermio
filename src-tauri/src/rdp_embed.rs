@@ -404,6 +404,7 @@ mod win_impl {
         fn IsIconic(hwnd: Hwnd) -> Bool;
         fn IsWindowVisible(hwnd: Hwnd) -> Bool;
         fn ClientToScreen(hwnd: Hwnd, lp_point: *mut Point) -> Bool;
+        fn ScreenToClient(hwnd: Hwnd, lp_point: *mut Point) -> Bool;
         fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
         fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
         fn MapWindowPoints(hwnd_from: Hwnd, hwnd_to: Hwnd, lp_points: *mut Point, c_points: u32) -> i32;
@@ -427,6 +428,7 @@ mod win_impl {
             lparam: isize,
         ) -> isize;
         fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> Bool;
         fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
         fn GetGUIThreadInfo(id_thread: u32, pgui: *mut GuiThreadInfo) -> Bool;
         fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: Bool) -> Bool;
@@ -2449,8 +2451,8 @@ mod win_impl {
         Ok(png)
     }
 
-    /// Captures the live Embedded RDP host viewport on the Win32 UI thread as a PNG data URL.
-    pub fn capture_screenshot_on_main_thread(entry: &EmbeddedRdpEntry) -> Result<String, String> {
+    /// Captures the live Embedded RDP host viewport on the Win32 UI thread as raw `(width, height, RGBA)`.
+    pub fn capture_rgba_on_main_thread(entry: &EmbeddedRdpEntry) -> Result<(u32, u32, Vec<u8>), String> {
         const PW_CLIENTONLY: u32 = 0x0000_0001;
         const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
         const SRCCOPY: u32 = 0x00CC_0020;
@@ -2557,6 +2559,9 @@ mod win_impl {
             ReleaseDC(ptr::null_mut(), screen_dc);
 
             if !captured {
+                if IsWindowVisible(hwnd) == 0 {
+                    return Err("Embedded RDP surface is currently hidden or obscured (e.g. a modal dialog is open or the tab is inactive). Close the modal or focus the RDP tab and retry.".to_string());
+                }
                 return Err("Failed capturing embedded RDP surface".to_string());
             }
 
@@ -2566,11 +2571,17 @@ mod win_impl {
                 px[3] = 255;
             }
 
-            let png_bytes = encode_rgba_to_png(w as u32, h as u32, &bgra)?;
-            use base64::Engine;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-            Ok(format!("data:image/png;base64,{}", b64))
+            Ok((w as u32, h as u32, bgra))
         }
+    }
+
+    /// Captures the live Embedded RDP host viewport on the Win32 UI thread as a PNG data URL.
+    pub fn capture_screenshot_on_main_thread(entry: &EmbeddedRdpEntry) -> Result<String, String> {
+        let (w, h, rgba) = capture_rgba_on_main_thread(entry)?;
+        let png_bytes = encode_rgba_to_png(w, h, &rgba)?;
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        Ok(format!("data:image/png;base64,{}", b64))
     }
 
     /// Encodes a hardware AT Set-1 scan code for `IMsRdpClientNonScriptable::SendKeys`.
@@ -2908,6 +2919,131 @@ mod win_impl {
         let steps = build_rdp_action_keys(action)?;
         let atomic = matches!(action, "ctrl_alt_del" | "win_key");
         send_scancode_steps_on_main_thread(entry, &steps, true, atomic)
+    }
+
+    /// Injects a Win32 mouse event directly into `mstscax.dll`'s `IHWindowClass` input window.
+    /// Coordinates `(x, y)` are in the embedded RDP viewport's client pixel space.
+    pub fn send_mouse_event_on_main_thread(
+        entry: &EmbeddedRdpEntry,
+        kind: &str,
+        x: i32,
+        y: i32,
+        button: &str,
+        delta_y: i32,
+    ) -> Result<(), String> {
+        const WM_MOUSEMOVE: u32 = 0x0200;
+        const WM_LBUTTONDOWN: u32 = 0x0201;
+        const WM_LBUTTONUP: u32 = 0x0202;
+        const WM_LBUTTONDBLCLK: u32 = 0x0203;
+        const WM_RBUTTONDOWN: u32 = 0x0204;
+        const WM_RBUTTONUP: u32 = 0x0205;
+        const WM_MBUTTONDOWN: u32 = 0x0207;
+        const WM_MBUTTONUP: u32 = 0x0208;
+        const WM_MOUSEWHEEL: u32 = 0x020A;
+        const MK_LBUTTON: usize = 0x0001;
+        const MK_RBUTTON: usize = 0x0002;
+        const MK_MBUTTON: usize = 0x0010;
+
+        fn pack_lparam(px: i32, py: i32) -> isize {
+            let lo = (px as i16 as u16) as u32;
+            let hi = (py as i16 as u16) as u32;
+            ((hi << 16) | lo) as isize
+        }
+
+        unsafe {
+            let host = entry.host_hwnd as Hwnd;
+            if host.is_null() || IsWindow(host) == 0 {
+                return Err("Embedded RDP window is not active".to_string());
+            }
+            let mut rc = Rect::default();
+            if GetClientRect(host, &mut rc) == 0 {
+                return Err("Failed reading RDP viewport dimensions".to_string());
+            }
+            let max_x = (rc.right - rc.left).saturating_sub(1).max(0);
+            let max_y = (rc.bottom - rc.top).saturating_sub(1).max(0);
+            let clamped_x = x.clamp(0, max_x);
+            let clamped_y = y.clamp(0, max_y);
+
+            let mut search = InputWndSearch {
+                ih_hwnd: ptr::null_mut(),
+                ui_main_hwnd: ptr::null_mut(),
+                atl_hwnd: ptr::null_mut(),
+                last_child: ptr::null_mut(),
+            };
+            let _ = EnumChildWindows(
+                host,
+                find_rdp_input_child_cb,
+                &mut search as *mut InputWndSearch as isize,
+            );
+            let target = if !search.ih_hwnd.is_null() {
+                search.ih_hwnd
+            } else if !search.ui_main_hwnd.is_null() {
+                search.ui_main_hwnd
+            } else {
+                host
+            };
+
+            let mut screen_pt = Point {
+                x: clamped_x,
+                y: clamped_y,
+            };
+            let _ = ClientToScreen(host, &mut screen_pt);
+            let mut local_pt = screen_pt;
+            let _ = ScreenToClient(target, &mut local_pt);
+            let lp = pack_lparam(local_pt.x, local_pt.y);
+
+            if kind != "move" {
+                focus_rdp_input_window(host, false);
+            }
+
+            let btn_flags = match button {
+                "right" => MK_RBUTTON,
+                "middle" => MK_MBUTTON,
+                _ => MK_LBUTTON,
+            };
+
+            match kind {
+                "move" => {
+                    let _ = PostMessageW(target, WM_MOUSEMOVE, 0, lp);
+                }
+                "move_pressed" => {
+                    let _ = PostMessageW(target, WM_MOUSEMOVE, btn_flags, lp);
+                }
+                "down" => {
+                    let _ = PostMessageW(target, WM_MOUSEMOVE, 0, lp);
+                    let msg = match button {
+                        "right" => WM_RBUTTONDOWN,
+                        "middle" => WM_MBUTTONDOWN,
+                        _ => WM_LBUTTONDOWN,
+                    };
+                    let _ = PostMessageW(target, msg, btn_flags, lp);
+                }
+                "up" => {
+                    let msg = match button {
+                        "right" => WM_RBUTTONUP,
+                        "middle" => WM_MBUTTONUP,
+                        _ => WM_LBUTTONUP,
+                    };
+                    let _ = PostMessageW(target, msg, 0, lp);
+                }
+                "dblclick" => {
+                    let _ = PostMessageW(target, WM_MOUSEMOVE, 0, lp);
+                    let _ = PostMessageW(target, WM_LBUTTONDBLCLK, MK_LBUTTON, lp);
+                    let _ = PostMessageW(target, WM_LBUTTONUP, 0, lp);
+                }
+                "wheel" => {
+                    let wheel_delta = (delta_y.clamp(-10, 10) * 120) as i16 as u16;
+                    let wp = ((wheel_delta as usize) << 16) & 0xFFFF_0000;
+                    // WM_MOUSEWHEEL uses screen coordinates in lParam per Win32 spec
+                    let screen_lp = pack_lparam(screen_pt.x, screen_pt.y);
+                    let _ = PostMessageW(target, WM_MOUSEWHEEL, wp, screen_lp);
+                }
+                other => {
+                    return Err(format!("Unsupported RDP mouse event kind: {}", other));
+                }
+            }
+            Ok(())
+        }
     }
 
     pub fn destroy_on_main_thread(entry: EmbeddedRdpEntry) {
@@ -3319,6 +3455,313 @@ impl EmbeddedRdpManager {
 
     #[cfg(not(target_os = "windows"))]
     pub fn close_all_on_window(&self, _window: &Window) {}
+
+    pub fn has_session(&self, session_id: &str) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(session_id)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = session_id;
+            false
+        }
+    }
+
+    pub async fn query_status_from_app(
+        &self,
+        app: &tauri::AppHandle,
+        session_id: &str,
+    ) -> EmbeddedRdpStatus {
+        #[cfg(target_os = "windows")]
+        {
+            let Some(window) = app.get_webview_window("main") else {
+                return EmbeddedRdpStatus {
+                    active: false,
+                    state: "disconnected".to_string(),
+                    disconnect_reason: None,
+                    error_message: Some("Main window unavailable".to_string()),
+                };
+            };
+            let sessions_arc = Arc::clone(&self.sessions);
+            let sid = session_id.to_string();
+            let (tx, rx) = tokio::sync::oneshot::channel::<EmbeddedRdpStatus>();
+            let scheduled = window.run_on_main_thread(move || {
+                let mut guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let st = if let Some(entry) = guard.get_mut(&sid) {
+                    win_impl::query_status_on_main_thread(entry)
+                } else {
+                    EmbeddedRdpStatus {
+                        active: false,
+                        state: "disconnected".to_string(),
+                        disconnect_reason: None,
+                        error_message: None,
+                    }
+                };
+                let _ = tx.send(st);
+            });
+            if scheduled.is_err() {
+                return EmbeddedRdpStatus {
+                    active: false,
+                    state: "disconnected".to_string(),
+                    disconnect_reason: None,
+                    error_message: None,
+                };
+            }
+            rx.await.unwrap_or(EmbeddedRdpStatus {
+                active: false,
+                state: "disconnected".to_string(),
+                disconnect_reason: None,
+                error_message: None,
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (app, session_id);
+            EmbeddedRdpStatus {
+                active: false,
+                state: "unsupported".to_string(),
+                disconnect_reason: None,
+                error_message: Some("Embedded RDP is supported on Windows only; use VNC for cross-platform MCP GUI control".to_string()),
+            }
+        }
+    }
+
+    pub async fn capture_rgba_from_app(
+        &self,
+        app: &tauri::AppHandle,
+        session_id: &str,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        #[cfg(target_os = "windows")]
+        {
+            let window = app
+                .get_webview_window("main")
+                .ok_or_else(|| "Main window unavailable for RDP capture".to_string())?;
+            let sessions_arc = Arc::clone(&self.sessions);
+            let sid = session_id.to_string();
+            let (tx, rx) = tokio::sync::oneshot::channel::<Result<(u32, u32, Vec<u8>), String>>();
+            window
+                .run_on_main_thread(move || {
+                    let guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let res = if let Some(entry) = guard.get(&sid) {
+                        win_impl::capture_rgba_on_main_thread(entry)
+                    } else {
+                        Err("Embedded RDP session is not active".to_string())
+                    };
+                    let _ = tx.send(res);
+                })
+                .map_err(|e| format!("Failed dispatching RDP capture to UI thread: {}", e))?;
+            rx.await
+                .map_err(|_| "RDP capture channel closed unexpectedly".to_string())?
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (app, session_id);
+            Err("Embedded RDP screen capture is only available on Windows; use VNC on macOS/Linux".to_string())
+        }
+    }
+
+    pub async fn send_mouse_event_from_app(
+        &self,
+        app: &tauri::AppHandle,
+        session_id: &str,
+        kind: &str,
+        x: i32,
+        y: i32,
+        button: &str,
+        delta_y: i32,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            let window = app
+                .get_webview_window("main")
+                .ok_or_else(|| "Main window unavailable for RDP mouse injection".to_string())?;
+            let sessions_arc = Arc::clone(&self.sessions);
+            let sid = session_id.to_string();
+            let kind_s = kind.to_string();
+            let btn_s = button.to_string();
+            let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+            window
+                .run_on_main_thread(move || {
+                    let guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let res = if let Some(entry) = guard.get(&sid) {
+                        win_impl::send_mouse_event_on_main_thread(entry, &kind_s, x, y, &btn_s, delta_y)
+                    } else {
+                        Err("Embedded RDP session is not active".to_string())
+                    };
+                    let _ = tx.send(res);
+                })
+                .map_err(|e| format!("Failed dispatching RDP mouse event to UI thread: {}", e))?;
+            rx.await
+                .map_err(|_| "RDP mouse channel closed unexpectedly".to_string())?
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (app, session_id, kind, x, y, button, delta_y);
+            Err("Embedded RDP mouse injection is only available on Windows".to_string())
+        }
+    }
+
+    pub async fn send_scancode_steps_from_app(
+        &self,
+        app: &tauri::AppHandle,
+        session_id: &str,
+        steps: Vec<(bool, i32)>,
+        atomic: bool,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            let window = app
+                .get_webview_window("main")
+                .ok_or_else(|| "Main window unavailable for RDP keyboard injection".to_string())?;
+            let sessions_arc = Arc::clone(&self.sessions);
+            let sid = session_id.to_string();
+            let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+            window
+                .run_on_main_thread(move || {
+                    let guard = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let res = if let Some(entry) = guard.get(&sid) {
+                        win_impl::send_scancode_steps_on_main_thread(entry, &steps, true, atomic)
+                    } else {
+                        Err("Embedded RDP session is not active".to_string())
+                    };
+                    let _ = tx.send(res);
+                })
+                .map_err(|e| format!("Failed dispatching RDP keyboard event to UI thread: {}", e))?;
+            rx.await
+                .map_err(|_| "RDP keyboard channel closed unexpectedly".to_string())?
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (app, session_id, steps, atomic);
+            Err("Embedded RDP keyboard injection is only available on Windows".to_string())
+        }
+    }
+}
+
+/// Maps a key name (e.g. "Ctrl", "Win", "Enter", "F5", "a") to AT Set-1 `(scan_code, is_extended)`.
+pub fn map_key_name_to_at_scancode(key: &str) -> Option<(u32, bool)> {
+    let lower = key.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "esc" | "escape" => Some((0x01, false)),
+        "1" | "!" => Some((0x02, false)),
+        "2" | "@" => Some((0x03, false)),
+        "3" | "#" => Some((0x04, false)),
+        "4" | "$" => Some((0x05, false)),
+        "5" | "%" => Some((0x06, false)),
+        "6" | "^" => Some((0x07, false)),
+        "7" | "&" => Some((0x08, false)),
+        "8" | "*" => Some((0x09, false)),
+        "9" | "(" => Some((0x0A, false)),
+        "0" | ")" => Some((0x0B, false)),
+        "-" | "_" => Some((0x0C, false)),
+        "=" | "+" => Some((0x0D, false)),
+        "backspace" | "bs" => Some((0x0E, false)),
+        "tab" => Some((0x0F, false)),
+        "q" => Some((0x10, false)),
+        "w" => Some((0x11, false)),
+        "e" => Some((0x12, false)),
+        "r" => Some((0x13, false)),
+        "t" => Some((0x14, false)),
+        "y" => Some((0x15, false)),
+        "u" => Some((0x16, false)),
+        "i" => Some((0x17, false)),
+        "o" => Some((0x18, false)),
+        "p" => Some((0x19, false)),
+        "[" | "{" => Some((0x1A, false)),
+        "]" | "}" => Some((0x1B, false)),
+        "enter" | "return" => Some((0x1C, false)),
+        "ctrl" | "control" | "lctrl" | "controlleft" => Some((0x1D, false)),
+        "rctrl" | "controlright" => Some((0x1D, true)),
+        "a" => Some((0x1E, false)),
+        "s" => Some((0x1F, false)),
+        "d" => Some((0x20, false)),
+        "f" => Some((0x21, false)),
+        "g" => Some((0x22, false)),
+        "h" => Some((0x23, false)),
+        "j" => Some((0x24, false)),
+        "k" => Some((0x25, false)),
+        "l" => Some((0x26, false)),
+        ";" | ":" => Some((0x27, false)),
+        "'" | "\"" => Some((0x28, false)),
+        "`" | "~" => Some((0x29, false)),
+        "shift" | "lshift" | "shiftleft" => Some((0x2A, false)),
+        "\\" | "|" => Some((0x2B, false)),
+        "z" => Some((0x2C, false)),
+        "x" => Some((0x2D, false)),
+        "c" => Some((0x2E, false)),
+        "v" => Some((0x2F, false)),
+        "b" => Some((0x30, false)),
+        "n" => Some((0x31, false)),
+        "m" => Some((0x32, false)),
+        "," | "<" => Some((0x33, false)),
+        "." | ">" => Some((0x34, false)),
+        "/" | "?" => Some((0x35, false)),
+        "rshift" | "shiftright" => Some((0x36, false)),
+        "alt" | "lalt" | "altleft" | "option" => Some((0x38, false)),
+        "ralt" | "altright" => Some((0x38, true)),
+        "space" | " " => Some((0x39, false)),
+        "capslock" => Some((0x3A, false)),
+        "f1" => Some((0x3B, false)),
+        "f2" => Some((0x3C, false)),
+        "f3" => Some((0x3D, false)),
+        "f4" => Some((0x3E, false)),
+        "f5" => Some((0x3F, false)),
+        "f6" => Some((0x40, false)),
+        "f7" => Some((0x41, false)),
+        "f8" => Some((0x42, false)),
+        "f9" => Some((0x43, false)),
+        "f10" => Some((0x44, false)),
+        "f11" => Some((0x57, false)),
+        "f12" => Some((0x58, false)),
+        "home" => Some((0x47, true)),
+        "up" | "arrowup" => Some((0x48, true)),
+        "pageup" | "pgup" => Some((0x49, true)),
+        "left" | "arrowleft" => Some((0x4B, true)),
+        "right" | "arrowright" => Some((0x4D, true)),
+        "end" => Some((0x4F, true)),
+        "down" | "arrowdown" => Some((0x50, true)),
+        "pagedown" | "pgdn" => Some((0x51, true)),
+        "insert" | "ins" => Some((0x52, true)),
+        "delete" | "del" => Some((0x53, true)),
+        "win" | "super" | "meta" | "cmd" | "command" | "lwin" | "metaleft" => Some((0x5B, true)),
+        "rwin" | "metaright" => Some((0x5C, true)),
+        _ => None,
+    }
+}
+
+/// Maps a printable ASCII character (plus `\n` / `\t`) to `(scan_code, is_extended, needs_shift)` for US keyboard layout.
+pub fn ascii_char_to_at_scancode(ch: char) -> Option<(u32, bool, bool)> {
+    match ch {
+        '\n' | '\r' => Some((0x1C, false, false)),
+        '\t' => Some((0x0F, false, false)),
+        ' ' => Some((0x39, false, false)),
+        'a'..='z' => {
+            let (sc, ext) = map_key_name_to_at_scancode(&ch.to_string())?;
+            Some((sc, ext, false))
+        }
+        'A'..='Z' => {
+            let (sc, ext) = map_key_name_to_at_scancode(&ch.to_ascii_lowercase().to_string())?;
+            Some((sc, ext, true))
+        }
+        '0'..='9' | '-' | '=' | '[' | ']' | '\\' | ';' | '\'' | '`' | ',' | '.' | '/' => {
+            let (sc, ext) = map_key_name_to_at_scancode(&ch.to_string())?;
+            Some((sc, ext, false))
+        }
+        '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*' | '(' | ')' | '_' | '+' | '{' | '}' | '|'
+        | ':' | '"' | '~' | '<' | '>' | '?' => {
+            let (sc, ext) = map_key_name_to_at_scancode(&ch.to_string())?;
+            Some((sc, ext, true))
+        }
+        _ => None,
+    }
+}
+
+pub fn encode_at_scancode(scan_code: u32, is_extended: bool) -> i32 {
+    ((scan_code & 0xFF) | if is_extended { 0x0100 } else { 0 }) as i32
 }
 
 /// Restores Win32 keyboard focus back to an embedded RDP host's `IHWindowClass` on the main UI
