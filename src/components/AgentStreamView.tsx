@@ -114,6 +114,7 @@ interface AgentStreamViewProps {
   onUpdateSessionCredentials?: (user?: string, pass?: string) => void;
   onSplitScreen?: (direction: 'right' | 'down' | 'left' | 'up') => void;
   isSplitMode?: boolean;
+  onUnsplitPane?: () => void;
   onCloseSplit?: () => void;
   onRestoreSingle?: () => void;
   onCloseSession?: () => void;
@@ -133,6 +134,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   onUpdateSessionCredentials,
   onSplitScreen,
   isSplitMode,
+  onUnsplitPane,
   onCloseSplit,
   onRestoreSingle,
   onCloseSession,
@@ -6968,6 +6970,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           }}
           isSplitMode={isSplitMode}
           onSplitScreen={onSplitScreen}
+          onUnsplitPane={onUnsplitPane}
           onCloseSplit={onCloseSplit}
           onRestoreSingle={onRestoreSingle}
           showAiProcess={showAiProcess}

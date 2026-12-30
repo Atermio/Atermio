@@ -2533,7 +2533,7 @@ pub fn upload_sftp_file(
 /// (when the active 30s window was just consumed by the SSH terminal) sleeps off the async runtime.
 /// When `reuse_pooled_channel` is `true` and `SFTP_POOL` already has an alive channel for this
 /// session, skips TOTP generation/cooldown entirely for zero-latency directory navigation.
-fn resolve_sftp_session_with_vault(
+pub(crate) fn resolve_sftp_session_with_vault(
     app: &AppHandle,
     sess: &RemoteSessionConfig,
     reuse_pooled_channel: bool,

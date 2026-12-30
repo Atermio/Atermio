@@ -581,3 +581,37 @@ export function computeSessionCloseTransition(
     shouldResetToDefaultLocal: false,
   };
 }
+
+export interface PaneUnsplitTransitionResult {
+  nextSplitTree: SplitNode | null;
+  nextActiveSessionId: string;
+}
+
+/**
+ * Removes a single pane from the active split tree WITHOUT closing its underlying session tab.
+ * Promotes the pane's sibling to reclaim its space (or exits split mode when only 1 pane remains)
+ * and shifts focus to a neighbor pane if the removed pane was currently focused.
+ */
+export function computePaneUnsplitTransition(
+  splitTree: SplitNode | null,
+  activeSessionId: string,
+  targetSessionId: string
+): PaneUnsplitTransitionResult {
+  if (!splitTree) {
+    return { nextSplitTree: null, nextActiveSessionId: activeSessionId };
+  }
+  const neighbor = findNeighborSessionId(splitTree, targetSessionId);
+  const nextSplitTree = removeLeafBySessionId(splitTree, targetSessionId);
+
+  let nextActiveSessionId = activeSessionId;
+  if (activeSessionId === targetSessionId) {
+    if (neighbor) {
+      nextActiveSessionId = neighbor;
+    } else {
+      const remainingVisible = getSplitTreeSessionIds(nextSplitTree);
+      nextActiveSessionId = remainingVisible[0] || activeSessionId;
+    }
+  }
+
+  return { nextSplitTree, nextActiveSessionId };
+}

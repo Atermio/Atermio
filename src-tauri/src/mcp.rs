@@ -568,6 +568,39 @@ pub struct McpInboundApprovalRequest {
     pub client_hint: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOpenSessionRequest {
+    pub request_id: String,
+    pub target: String,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub force_new_tab: bool,
+    #[serde(default = "default_true")]
+    pub focus: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOpenSessionResponse {
+    pub session_id: String,
+    #[serde(default)]
+    pub saved_id: Option<String>,
+    pub name: String,
+    pub session_type: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub already_open: bool,
+    #[serde(default = "default_true")]
+    pub focused: bool,
+}
+
+type OpenSessionWaiterMap = HashMap<String, tokio::sync::oneshot::Sender<Result<McpOpenSessionResponse, String>>>;
+
 struct InboundServerRuntime {
     config: InboundMcpConfig,
     running: bool,
@@ -581,6 +614,7 @@ pub struct InboundMcpServerManager {
     runtime: Arc<Mutex<InboundServerRuntime>>,
     workspace: Arc<Mutex<McpWorkspaceSyncPayload>>,
     approval_waiters: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
+    open_session_waiters: Arc<Mutex<OpenSessionWaiterMap>>,
 }
 
 impl Default for InboundMcpServerManager {
@@ -707,6 +741,7 @@ impl InboundMcpServerManager {
             })),
             workspace: Arc::new(Mutex::new(McpWorkspaceSyncPayload::default())),
             approval_waiters: Arc::new(Mutex::new(HashMap::new())),
+            open_session_waiters: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -725,6 +760,23 @@ impl InboundMcpServerManager {
         }
     }
 
+    pub fn resolve_open_session(
+        &self,
+        request_id: &str,
+        result: Result<McpOpenSessionResponse, String>,
+    ) -> bool {
+        let mut map = self
+            .open_session_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = map.remove(request_id) {
+            let _ = tx.send(result);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Signals the local Inbound MCP HTTP server to shut down and unblocks any pending approval waiters.
     pub fn stop(&self) {
         {
@@ -737,6 +789,13 @@ impl InboundMcpServerManager {
         let mut waiters = self.approval_waiters.lock().unwrap_or_else(|e| e.into_inner());
         for (_, tx) in waiters.drain() {
             let _ = tx.send(false);
+        }
+        let mut open_waiters = self
+            .open_session_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, tx) in open_waiters.drain() {
+            let _ = tx.send(Err("Inbound MCP server stopped".to_string()));
         }
     }
 
@@ -841,6 +900,47 @@ fn inbound_tools_catalog() -> serde_json::Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {}
+            }
+        },
+        {
+            "name": "open_terminal_session",
+            "description": "Open (or focus an already-open) CLI terminal session tab in Atermio by saved host IP/hostname, session name, session_id, or 'local', establish a persistent stateful Unified Real PTY / device connection, and wait until ready so subsequent stateful commands, interactive REPLs/TUIs, and file transfers work seamlessly.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target saved or open session ID, host IP/hostname, session name, or 'local'."
+                    },
+                    "host": {
+                        "type": "string",
+                        "description": "Optional host IP or hostname alias (used if session_id is omitted)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional saved session name alias (used if session_id and host are omitted)."
+                    },
+                    "user": {
+                        "type": "string",
+                        "description": "Optional username to disambiguate when multiple saved sessions share the same host."
+                    },
+                    "port": {
+                        "type": "integer",
+                        "description": "Optional port to disambiguate when multiple saved sessions share the same host."
+                    },
+                    "force_new_tab": {
+                        "type": "boolean",
+                        "description": "If true, always open a brand new tab instead of reusing an already-open tab for the same host (default false)."
+                    },
+                    "focus": {
+                        "type": "boolean",
+                        "description": "If true (default), bring the opened or reused tab to the foreground in Atermio."
+                    },
+                    "wait_ready_ms": {
+                        "type": "integer",
+                        "description": "Maximum milliseconds to wait for the live PTY/device session to finish connecting (default 15000 for remote, 5000 for local; range 500-45000)."
+                    }
+                }
             }
         },
         {
@@ -969,6 +1069,135 @@ fn inbound_tools_catalog() -> serde_json::Value {
             }
         },
         {
+            "name": "list_remote_directory",
+            "description": "List files and directories on an SSH (via SFTP/SCP) or Local session (works for both open tabs and unopened saved SSH hosts).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID, host IP/hostname, or session name from list_terminal_sessions. Omit for active session."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Directory path to list (default '~')."
+                    },
+                    "max_entries": {
+                        "type": "integer",
+                        "description": "Maximum entries to return (default 200, range 1-1000)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "read_remote_file",
+            "description": "Read a text/config/log file from an SSH (via SFTP/SCP) or Local session with automatic credential masking when Privacy Masking is enabled.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID, host IP/hostname, or session name. Omit for active session."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the file to read (e.g. '/etc/nginx/nginx.conf' or '~/app.log')."
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "description": "Maximum bytes to read (default 131072 = 128KB, max 1048576 = 1MB)."
+                    }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "write_remote_file",
+            "description": "Write UTF-8 text content directly to a file on an SSH (via SFTP) or Local session without shell quoting/heredoc issues (up to 2MB). Governed by Atermio's 3-Tier Approval Engine.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID, host IP/hostname, or session name. Omit for active session."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Destination file path on the target host."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "UTF-8 file content to write (max 2MB; for larger or binary files use upload_file_to_session)."
+                    },
+                    "explanation": {
+                        "type": "string",
+                        "description": "Concise operational purpose shown in the approval & audit card."
+                    }
+                },
+                "required": ["path", "content"]
+            }
+        },
+        {
+            "name": "upload_file_to_session",
+            "description": "Upload a local file (binary, archive, script, config) to an SSH host (via pooled SFTP v3 with automatic SCP fallback) or copy within a Local session. Governed by Atermio's 3-Tier Approval Engine.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID, host IP/hostname, or session name (works for both open tabs and unopened saved SSH hosts). Omit for active session."
+                    },
+                    "local_path": {
+                        "type": "string",
+                        "description": "Absolute path of the local file to upload."
+                    },
+                    "remote_path": {
+                        "type": "string",
+                        "description": "Destination path on the remote host (if ending with '/', the local filename is appended automatically)."
+                    },
+                    "explanation": {
+                        "type": "string",
+                        "description": "Concise operational purpose shown in the approval & audit card."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Maximum transfer timeout in milliseconds (default 180000, range 5000-600000)."
+                    }
+                },
+                "required": ["local_path", "remote_path"]
+            }
+        },
+        {
+            "name": "download_file_from_session",
+            "description": "Download a remote file (logs, dumps, configs, archives) from an SSH host (via pooled SFTP v3 with automatic SCP fallback) or copy from a Local session to a local path. Governed by Atermio's 3-Tier Approval Engine.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID, host IP/hostname, or session name (works for both open tabs and unopened saved SSH hosts). Omit for active session."
+                    },
+                    "remote_path": {
+                        "type": "string",
+                        "description": "Source file path on the remote host."
+                    },
+                    "local_path": {
+                        "type": "string",
+                        "description": "Destination local file path or existing local directory (parent directories are created automatically)."
+                    },
+                    "explanation": {
+                        "type": "string",
+                        "description": "Concise operational purpose shown in the approval & audit card."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Maximum transfer timeout in milliseconds (default 180000, range 5000-600000)."
+                    }
+                },
+                "required": ["remote_path", "local_path"]
+            }
+        },
+        {
             "name": "probe_switch_cli_help",
             "description": "Query real-time context-sensitive '?' CLI help on an active Serial or Telnet network switch/router without submitting a newline.",
             "inputSchema": {
@@ -1029,6 +1258,79 @@ fn inbound_tools_catalog() -> serde_json::Value {
     ])
 }
 
+fn session_has_auth(s: &crate::remote::RemoteSessionConfig) -> bool {
+    s.password
+        .as_deref()
+        .map(|p| !p.is_empty())
+        .unwrap_or(false)
+        || s.key_path
+            .as_deref()
+            .map(|k| !k.trim().is_empty())
+            .unwrap_or(false)
+        || s.managed_key_id
+            .as_deref()
+            .map(|m| !m.trim().is_empty())
+            .unwrap_or(false)
+}
+
+fn find_best_mcp_session<'a>(
+    ws: &'a McpWorkspaceSyncPayload,
+    target: &str,
+) -> Option<&'a crate::remote::RemoteSessionConfig> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact_id) = ws.sessions.iter().find(|s| s.id == trimmed) {
+        return Some(exact_id);
+    }
+
+    let target_lower = trimmed.to_lowercase();
+    let mut best: Option<(&crate::remote::RemoteSessionConfig, i32)> = None;
+    for s in &ws.sessions {
+        let host_match = s
+            .host
+            .as_deref()
+            .map(|h| h.trim().eq_ignore_ascii_case(&target_lower))
+            .unwrap_or(false);
+        let name_match = s.name.trim().eq_ignore_ascii_case(&target_lower);
+        let serial_match = s
+            .serial_port
+            .as_deref()
+            .map(|p| p.trim().eq_ignore_ascii_case(&target_lower))
+            .unwrap_or(false);
+        if !host_match && !name_match && !serial_match {
+            continue;
+        }
+        let mut score: i32 = if name_match {
+            810
+        } else if host_match {
+            805
+        } else {
+            800
+        };
+        if ws.open_session_ids.iter().any(|id| id == &s.id) {
+            score += 100;
+        }
+        if matches!(s.session_type.as_str(), "ssh" | "telnet") {
+            if s.user
+                .as_deref()
+                .map(|u| !u.trim().is_empty())
+                .unwrap_or(false)
+            {
+                score += 20;
+            }
+            if session_has_auth(s) {
+                score += 40;
+            }
+        }
+        if best.map(|(_, b)| score > b).unwrap_or(true) {
+            best = Some((s, score));
+        }
+    }
+    best.map(|(s, _)| s)
+}
+
 fn resolve_mcp_session_id(
     ws: &McpWorkspaceSyncPayload,
     args: &serde_json::Value,
@@ -1041,24 +1343,10 @@ fn resolve_mcp_session_id(
         .map(str::to_string)
         .or_else(|| ws.active_session_id.clone());
 
-    let sess_cfg = if let Some(ref sid) = target_id {
-        ws.sessions
-            .iter()
-            .find(|s| &s.id == sid)
-            .or_else(|| {
-                let sid_lower = sid.to_lowercase();
-                ws.sessions.iter().find(|s| {
-                    s.host
-                        .as_deref()
-                        .map(|h| h.trim().eq_ignore_ascii_case(&sid_lower))
-                        .unwrap_or(false)
-                        || s.name.trim().eq_ignore_ascii_case(&sid_lower)
-                })
-            })
-            .cloned()
-    } else {
-        None
-    };
+    let sess_cfg = target_id
+        .as_deref()
+        .and_then(|sid| find_best_mcp_session(ws, sid))
+        .cloned();
 
     if target_id.is_some() && sess_cfg.is_none() {
         return Err(format!(
@@ -1134,6 +1422,275 @@ fn assess_stdin_payload_risk(
         }
     }
     crate::ai::AiEngine::assess_risk(stripped)
+}
+
+fn should_require_mcp_approval(
+    approval_mode: &str,
+    risk_level: &crate::ai::RiskLevel,
+    mcp_skip_approval: bool,
+) -> bool {
+    !mcp_skip_approval
+        && (approval_mode == "manual"
+            || (approval_mode == "safe" && *risk_level != crate::ai::RiskLevel::Safe)
+            || *risk_level == crate::ai::RiskLevel::Critical)
+}
+
+fn assess_remote_file_write_risk(remote_path: &str) -> (crate::ai::RiskLevel, Option<String>) {
+    let norm = remote_path.trim().replace('\\', "/").to_ascii_lowercase();
+    let critical_prefixes = [
+        "/etc/",
+        "/boot/",
+        "/bin/",
+        "/sbin/",
+        "/usr/bin/",
+        "/usr/sbin/",
+        "/lib/",
+        "/lib64/",
+        "/root/.ssh/",
+        "/var/spool/cron/",
+        "c:/windows/",
+        "c:/program files/",
+    ];
+    let critical_fragments = [
+        "/.ssh/authorized_keys",
+        "/.ssh/id_",
+        "/etc/sudoers",
+        "/etc/passwd",
+        "/etc/shadow",
+        "/etc/crontab",
+    ];
+    if critical_prefixes.iter().any(|p| norm.starts_with(p))
+        || critical_fragments.iter().any(|f| norm.contains(f))
+    {
+        return (
+            crate::ai::RiskLevel::Critical,
+            Some("Writing or overwriting a sensitive system or authentication file path".to_string()),
+        );
+    }
+    (
+        crate::ai::RiskLevel::Warning,
+        Some("Writing or uploading a file to the target host".to_string()),
+    )
+}
+
+fn assess_local_file_write_risk(
+    local_path: &str,
+    already_exists: bool,
+) -> (crate::ai::RiskLevel, Option<String>) {
+    let norm = local_path.trim().replace('\\', "/").to_ascii_lowercase();
+    let critical_prefixes = [
+        "/etc/",
+        "/boot/",
+        "/bin/",
+        "/sbin/",
+        "/usr/bin/",
+        "/usr/sbin/",
+        "/system/",
+        "c:/windows/",
+        "c:/program files/",
+    ];
+    if critical_prefixes.iter().any(|p| norm.starts_with(p)) || norm.contains("/.ssh/") {
+        return (
+            crate::ai::RiskLevel::Critical,
+            Some("Writing downloaded file into a sensitive local system or SSH directory".to_string()),
+        );
+    }
+    if already_exists {
+        return (
+            crate::ai::RiskLevel::Warning,
+            Some("Destination local file already exists and will be overwritten".to_string()),
+        );
+    }
+    (crate::ai::RiskLevel::Safe, None)
+}
+
+fn resolve_home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+}
+
+fn expand_local_path(raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return resolve_home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(home) = resolve_home_dir() {
+            return home.join(rest);
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
+fn resolve_upload_remote_dest(remote_path: &str, local_path: &std::path::Path) -> String {
+    let trimmed = remote_path.trim();
+    if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        let base_name = local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("upload.bin");
+        format!("{}{}", trimmed, base_name)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn resolve_download_local_dest(
+    raw_local_path: &str,
+    remote_path: &str,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw_local_path.trim();
+    if trimmed.is_empty() {
+        return Err("Parameter `local_path` is required".to_string());
+    }
+    let expanded = expand_local_path(trimmed);
+    let wants_dir = trimmed.ends_with('/') || trimmed.ends_with('\\') || expanded.is_dir();
+    if wants_dir {
+        let remote_norm = remote_path.trim().replace('\\', "/");
+        let base_name = remote_norm
+            .rsplit('/')
+            .find(|s| !s.is_empty())
+            .ok_or_else(|| format!("Cannot infer filename from remote_path '{}'", remote_path))?;
+        Ok(expanded.join(base_name))
+    } else {
+        Ok(expanded)
+    }
+}
+
+fn list_local_dir_for_mcp(
+    raw_path: &str,
+    max_entries: usize,
+) -> Result<(String, Vec<crate::file_manager::RemoteFileInfo>, usize, bool), String> {
+    let target_dir = if raw_path.trim().is_empty() || raw_path.trim() == "~" {
+        resolve_home_dir().unwrap_or_else(|| std::path::PathBuf::from("."))
+    } else {
+        expand_local_path(raw_path)
+    };
+    let canonical = target_dir.canonicalize().unwrap_or_else(|_| target_dir.clone());
+    let read_dir = std::fs::read_dir(&canonical)
+        .map_err(|e| format!("Failed to read local directory '{}': {}", canonical.display(), e))?;
+
+    let mut all_items: Vec<crate::file_manager::RemoteFileInfo> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let meta = std::fs::symlink_metadata(&path).ok();
+        let is_symlink = meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+        let effective_meta = if is_symlink {
+            std::fs::metadata(&path).ok().or(meta)
+        } else {
+            meta
+        };
+        let is_dir = effective_meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = if is_dir {
+            0
+        } else {
+            effective_meta.as_ref().map(|m| m.len()).unwrap_or(0)
+        };
+        let modified = effective_meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        all_items.push(crate::file_manager::RemoteFileInfo {
+            name,
+            path: path.to_string_lossy().replace('\\', "/"),
+            is_dir,
+            is_symlink,
+            size,
+            modified,
+            modified_str: None,
+            permissions: if is_dir { "drwxr-xr-x" } else { "-rw-r--r--" }.to_string(),
+            owner: String::new(),
+            group: String::new(),
+            target: None,
+        });
+    }
+    all_items.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    });
+    let total = all_items.len();
+    let truncated = total > max_entries;
+    all_items.truncate(max_entries);
+    Ok((
+        canonical.to_string_lossy().replace('\\', "/"),
+        all_items,
+        total,
+        truncated,
+    ))
+}
+
+fn register_opened_session_in_workspace(
+    mgr: &InboundMcpServerManager,
+    opened: &McpOpenSessionResponse,
+) {
+    let mut ws = mgr.workspace.lock().unwrap_or_else(|e| e.into_inner());
+    if !ws.open_session_ids.iter().any(|id| id == &opened.session_id) {
+        ws.open_session_ids.push(opened.session_id.clone());
+    }
+    if opened.focused {
+        ws.active_session_id = Some(opened.session_id.clone());
+    }
+    if !ws.sessions.iter().any(|s| s.id == opened.session_id) {
+        if let Some(ref sid) = opened.saved_id {
+            if let Some(mut cloned) = ws.sessions.iter().find(|s| &s.id == sid).cloned() {
+                cloned.id = opened.session_id.clone();
+                ws.sessions.insert(0, cloned);
+                return;
+            }
+        }
+        if opened.session_type == "local" {
+            ws.sessions.insert(
+                0,
+                crate::remote::RemoteSessionConfig {
+                    id: opened.session_id.clone(),
+                    name: opened.name.clone(),
+                    session_type: "local".to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+}
+
+async fn await_inbound_mcp_open_session(
+    mgr: &InboundMcpServerManager,
+    app: &AppHandle,
+    req: McpOpenSessionRequest,
+) -> Result<McpOpenSessionResponse, String> {
+    let req_id = req.request_id.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<McpOpenSessionResponse, String>>();
+    {
+        let mut map = mgr
+            .open_session_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(req_id.clone(), tx);
+    }
+    if let Err(e) = app.emit("mcp-inbound-open-session-req", req) {
+        let mut map = mgr
+            .open_session_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&req_id);
+        return Err(format!("Failed emitting open-session event to Atermio UI: {}", e));
+    }
+    match tokio::time::timeout(Duration::from_secs(8), rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("Atermio UI closed open-session channel unexpectedly".to_string()),
+        Err(_) => {
+            let mut map = mgr
+                .open_session_waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&req_id);
+            Err("Timed out waiting for Atermio UI to open the terminal session tab".to_string())
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1232,12 +1789,15 @@ async fn execute_inbound_mcp_tool(
                                 c.to_string()
                             }
                         });
+                    let has_auth = session_has_auth(s);
                     serde_json::json!({
                         "id": s.id,
                         "name": s.name,
                         "session_type": s.session_type,
                         "host": s.host,
                         "port": s.port,
+                        "user": s.user,
+                        "has_auth": has_auth,
                         "serial_port": s.serial_port,
                         "baud_rate": s.baud_rate,
                         "device_type": s.device_type,
@@ -1255,6 +1815,139 @@ async fn execute_inbound_mcp_tool(
                 })
                 .collect();
             serde_json::to_string_pretty(&sanitized).map_err(|e| e.to_string())
+        }
+        "open_terminal_session" => {
+            let target = args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .or_else(|| args.get("host").and_then(|v| v.as_str()))
+                .or_else(|| args.get("name").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "One of `session_id`, `host`, or `name` is required (use 'local' for a local shell or call list_terminal_sessions first)."
+                        .to_string()
+                })?
+                .to_string();
+            let user = args
+                .get("user")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let port = args
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok());
+            let force_new_tab = args
+                .get("force_new_tab")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let focus = args
+                .get("focus")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let req = McpOpenSessionRequest {
+                request_id: format!("mcp-open-{}", uuid::Uuid::new_v4()),
+                target,
+                user,
+                port,
+                force_new_tab,
+                focus,
+            };
+            let opened = await_inbound_mcp_open_session(mgr, app, req).await?;
+            register_opened_session_in_workspace(mgr, &opened);
+
+            let default_wait = if opened.session_type == "local" {
+                5_000u64
+            } else {
+                15_000u64
+            };
+            let wait_ready_ms = args
+                .get("wait_ready_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(default_wait)
+                .clamp(500, 45_000);
+
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ready_ms);
+            let upty_mgr = app.try_state::<crate::pty_shell::UnifiedPtyManager>();
+            let native_pty_mgr = app.try_state::<crate::pty::PtyManager>();
+            let device_mgr = crate::device::DeviceSessionManager::new();
+
+            let mut ready = false;
+            let mut needs_interactive_auth = false;
+            let mut latest_upty_snap: Option<crate::pty_shell::UnifiedLiveSnapshot> = None;
+
+            loop {
+                match opened.session_type.as_str() {
+                    "ssh" | "local" | "" => {
+                        if let Some(ref um) = upty_mgr {
+                            if let Some(snap) = um.get_live_snapshot(&opened.session_id) {
+                                let is_pwd = snap.is_password_hint;
+                                let is_ready_now = !snap.is_busy
+                                    || snap.in_native_canvas
+                                    || snap.in_alt_screen
+                                    || snap.repl_active;
+                                latest_upty_snap = Some(snap);
+                                if is_pwd {
+                                    needs_interactive_auth = true;
+                                    break;
+                                }
+                                if is_ready_now {
+                                    ready = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(ref pm) = native_pty_mgr {
+                            if pm.resolve_foreground_pty_id(&opened.session_id).is_some() {
+                                ready = true;
+                                break;
+                            }
+                        }
+                    }
+                    "telnet" | "serial" => {
+                        if device_mgr.has_session(&opened.session_id) {
+                            ready = true;
+                            break;
+                        }
+                    }
+                    _ => {
+                        ready = true;
+                        break;
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+
+            let state_json = latest_upty_snap
+                .map(|s| sanitize_live_snapshot_json(s, ws_snapshot.privacy_masking));
+            let status_str = if needs_interactive_auth {
+                "needs_interactive_auth"
+            } else if ready {
+                "ready"
+            } else {
+                "connecting"
+            };
+
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": status_str,
+                "session_id": opened.session_id,
+                "saved_id": opened.saved_id,
+                "name": opened.name,
+                "session_type": opened.session_type,
+                "host": opened.host,
+                "port": opened.port,
+                "already_open": opened.already_open,
+                "focused": opened.focused,
+                "unified_pty_active": state_json.is_some(),
+                "state": state_json,
+            }))
+            .map_err(|e| e.to_string())
         }
         "read_terminal_context" => {
             let (target_id, _) = resolve_mcp_session_id(&ws_snapshot, args)?;
@@ -1354,7 +2047,7 @@ async fn execute_inbound_mcp_tool(
                 .clone();
             if !upty_mgr.has_session(&resolved_sid) {
                 return Err(format!(
-                    "Session '{}' does not have an open Unified Real PTY. Open the tab in Atermio first.",
+                    "Session '{}' does not have an open Unified Real PTY. Call `open_terminal_session` first to open this host tab in Atermio.",
                     session_label
                 ));
             }
@@ -1619,48 +2312,11 @@ async fn execute_inbound_mcp_tool(
                 .unwrap_or("External MCP operational command")
                 .to_string();
 
-            let target_id = args
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| ws_snapshot.active_session_id.clone());
-
-            let sess_cfg = if let Some(ref sid) = target_id {
-                ws_snapshot
-                    .sessions
-                    .iter()
-                    .find(|s| &s.id == sid)
-                    .or_else(|| {
-                        let sid_lower = sid.to_lowercase();
-                        ws_snapshot.sessions.iter().find(|s| {
-                            s.host
-                                .as_deref()
-                                .map(|h| h.trim().eq_ignore_ascii_case(&sid_lower))
-                                .unwrap_or(false)
-                                || s.name.trim().eq_ignore_ascii_case(&sid_lower)
-                        })
-                    })
-                    .cloned()
-            } else {
-                None
-            };
-            if target_id.is_some() && sess_cfg.is_none() {
-                return Err(format!(
-                    "Session '{}' not found in Atermio workspace. Call list_terminal_sessions first.",
-                    target_id.unwrap_or_default()
-                ));
-            }
-
+            let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
             let session_label = sess_cfg
                 .as_ref()
                 .map(|s| s.name.clone())
                 .unwrap_or_else(|| "Local Host Shell".to_string());
-            let resolved_sid = sess_cfg
-                .as_ref()
-                .map(|s| s.id.clone())
-                .unwrap_or_else(|| "local".to_string());
 
             let (risk_level, risk_reason) = crate::ai::AiEngine::assess_risk(&command);
             let approval_mode = ws_snapshot
@@ -1790,6 +2446,670 @@ async fn execute_inbound_mcp_tool(
                 }
             ))
         }
+        "list_remote_directory" => {
+            let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
+            let raw_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("~")
+                .to_string();
+            let max_entries = args
+                .get("max_entries")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(200)
+                .clamp(1, 1000) as usize;
+            let session_label = sess_cfg
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Local Host".to_string());
+            let sess_type = sess_cfg
+                .as_ref()
+                .map(|s| s.session_type.as_str())
+                .unwrap_or("local");
+
+            match sess_type {
+                "local" | "" => {
+                    let p_clone = raw_path.clone();
+                    let (current_path, items, total_items, truncated) =
+                        tokio::task::spawn_blocking(move || {
+                            list_local_dir_for_mcp(&p_clone, max_entries)
+                        })
+                        .await
+                        .map_err(|e| format!("Local directory list task failed: {}", e))??;
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "session_id": resolved_sid,
+                        "session_name": session_label,
+                        "current_path": current_path,
+                        "total_items": total_items,
+                        "truncated": truncated,
+                        "items": items,
+                    }))
+                    .map_err(|e| e.to_string())
+                }
+                "ssh" => {
+                    let sess = sess_cfg.ok_or_else(|| "SSH session config missing".to_string())?;
+                    let app_bg = app.clone();
+                    let p_clone = raw_path.clone();
+                    let mut dir_res = tokio::task::spawn_blocking(move || {
+                        let resolved =
+                            crate::file_manager::resolve_sftp_session_with_vault(&app_bg, &sess, true);
+                        crate::file_manager::list_sftp_directory(&resolved, &p_clone, false)
+                    })
+                    .await
+                    .map_err(|e| format!("SFTP directory list task failed: {}", e))??;
+                    let total_items = dir_res.items.len();
+                    let truncated = total_items > max_entries;
+                    dir_res.items.truncate(max_entries);
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "session_id": resolved_sid,
+                        "session_name": session_label,
+                        "current_path": dir_res.current_path,
+                        "total_items": total_items,
+                        "truncated": truncated,
+                        "items": dir_res.items,
+                    }))
+                    .map_err(|e| e.to_string())
+                }
+                other => Err(format!(
+                    "File operations require an SSH or Local session; session '{}' has type '{}'.",
+                    session_label, other
+                )),
+            }
+        }
+        "read_remote_file" => {
+            let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Parameter `path` is required".to_string())?
+                .to_string();
+            let max_bytes = args
+                .get("max_bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(131_072)
+                .clamp(1024, 1_048_576);
+            let session_label = sess_cfg
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Local Host".to_string());
+            let sess_type = sess_cfg
+                .as_ref()
+                .map(|s| s.session_type.as_str())
+                .unwrap_or("local");
+
+            let file_res = match sess_type {
+                "local" | "" => {
+                    let p_clone = path.clone();
+                    tokio::task::spawn_blocking(move || -> Result<crate::file_manager::FileContentResult, String> {
+                        use std::io::Read;
+                        let expanded = expand_local_path(&p_clone);
+                        let meta = std::fs::metadata(&expanded)
+                            .map_err(|e| format!("Failed to stat '{}': {}", expanded.display(), e))?;
+                        if meta.is_dir() {
+                            return Err(format!("Path '{}' is a directory, not a file", expanded.display()));
+                        }
+                        let total_size = meta.len();
+                        let mut file = std::fs::File::open(&expanded)
+                            .map_err(|e| format!("Failed to open '{}': {}", expanded.display(), e))?;
+                        let to_read = total_size.min(max_bytes) as usize;
+                        let mut buf = vec![0u8; to_read];
+                        file.read_exact(&mut buf)
+                            .map_err(|e| format!("Failed to read '{}': {}", expanded.display(), e))?;
+                        Ok(crate::file_manager::FileContentResult {
+                            content: String::from_utf8_lossy(&buf).to_string(),
+                            size: total_size,
+                            truncated: total_size > max_bytes,
+                        })
+                    })
+                    .await
+                    .map_err(|e| format!("Local file read task failed: {}", e))??
+                }
+                "ssh" => {
+                    let sess = sess_cfg.ok_or_else(|| "SSH session config missing".to_string())?;
+                    let app_bg = app.clone();
+                    let p_clone = path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let resolved =
+                            crate::file_manager::resolve_sftp_session_with_vault(&app_bg, &sess, true);
+                        crate::file_manager::read_sftp_file(&resolved, &p_clone, Some(max_bytes))
+                    })
+                    .await
+                    .map_err(|e| format!("SFTP read file task failed: {}", e))??
+                }
+                other => {
+                    return Err(format!(
+                        "File operations require an SSH or Local session; session '{}' has type '{}'.",
+                        session_label, other
+                    ));
+                }
+            };
+
+            let content = if ws_snapshot.privacy_masking {
+                mask_sensitive_text(&file_res.content)
+            } else {
+                file_res.content
+            };
+            serde_json::to_string_pretty(&serde_json::json!({
+                "session_id": resolved_sid,
+                "session_name": session_label,
+                "path": path,
+                "size": file_res.size,
+                "truncated": file_res.truncated,
+                "content": content,
+            }))
+            .map_err(|e| e.to_string())
+        }
+        "write_remote_file" => {
+            let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Parameter `path` is required".to_string())?
+                .to_string();
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Parameter `content` is required".to_string())?
+                .to_string();
+            if content.len() > 2 * 1024 * 1024 {
+                return Err(
+                    "Inline `write_remote_file` content exceeds 2MB limit; use `upload_file_to_session` for large or binary files."
+                        .to_string(),
+                );
+            }
+            let explanation = args
+                .get("explanation")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("External MCP remote file write")
+                .to_string();
+            let session_label = sess_cfg
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Local Host".to_string());
+            let sess_type = sess_cfg
+                .as_ref()
+                .map(|s| s.session_type.as_str())
+                .unwrap_or("local");
+            if !matches!(sess_type, "ssh" | "local" | "") {
+                return Err(format!(
+                    "File operations require an SSH or Local session; session '{}' has type '{}'.",
+                    session_label, sess_type
+                ));
+            }
+
+            let (risk_level, risk_reason) = assess_remote_file_write_risk(&path);
+            let approval_mode = ws_snapshot
+                .approval_mode
+                .as_deref()
+                .unwrap_or("manual")
+                .to_string();
+            let needs_approval =
+                should_require_mcp_approval(&approval_mode, &risk_level, mcp_skip_approval);
+            let req_id = format!("mcp-write-{}", uuid::Uuid::new_v4());
+            let action_summary = format!("write_remote_file {} ({} bytes)", path, content.len());
+            let approval_state = if needs_approval {
+                let approved = await_inbound_mcp_approval(
+                    mgr,
+                    app,
+                    &req_id,
+                    &resolved_sid,
+                    &session_label,
+                    &action_summary,
+                    &explanation,
+                    &risk_level,
+                    risk_reason.as_deref(),
+                    client_hint,
+                )
+                .await;
+                if !approved {
+                    return Err(format!(
+                        "Operator rejected or timed out Inbound MCP file write approval on '{}' for: {}",
+                        session_label, path
+                    ));
+                }
+                "manual_approved".to_string()
+            } else if mcp_skip_approval {
+                "auto_approved_mcp_bypass".to_string()
+            } else if approval_mode == "full" {
+                "auto_approved_full".to_string()
+            } else {
+                "auto_approved_safe".to_string()
+            };
+
+            let started = std::time::Instant::now();
+            let bytes_written = content.len();
+            match sess_type {
+                "local" | "" => {
+                    let p_clone = path.clone();
+                    let c_clone = content.clone();
+                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let expanded = expand_local_path(&p_clone);
+                        if let Some(parent) = expanded.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                std::fs::create_dir_all(parent).map_err(|e| {
+                                    format!("Failed to create parent directory '{}': {}", parent.display(), e)
+                                })?;
+                            }
+                        }
+                        std::fs::write(&expanded, c_clone.as_bytes())
+                            .map_err(|e| format!("Failed writing local file '{}': {}", expanded.display(), e))
+                    })
+                    .await
+                    .map_err(|e| format!("Local write task failed: {}", e))??;
+                }
+                "ssh" => {
+                    let sess = sess_cfg.ok_or_else(|| "SSH session config missing".to_string())?;
+                    let app_bg = app.clone();
+                    let p_clone = path.clone();
+                    let c_clone = content.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let resolved =
+                            crate::file_manager::resolve_sftp_session_with_vault(&app_bg, &sess, true);
+                        crate::file_manager::write_sftp_file(&resolved, &p_clone, &c_clone)
+                    })
+                    .await
+                    .map_err(|e| format!("SFTP write task failed: {}", e))??;
+                }
+                _ => unreachable!(),
+            }
+            let duration_ms = started.elapsed().as_millis() as u64;
+
+            let _ = app.emit(
+                "copilot-mirror-terminal-block",
+                crate::ai::CopilotMirrorBlockPayload {
+                    step_id: req_id,
+                    session_id: resolved_sid.clone(),
+                    command: action_summary,
+                    explanation: format!("[MCP: {}] {}", client_hint, explanation),
+                    risk_level,
+                    approval_state: approval_state.clone(),
+                    exit_code: 0,
+                    duration_ms,
+                    output: format!("Wrote {} bytes to {}", bytes_written, path),
+                },
+            );
+
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "written",
+                "session_id": resolved_sid,
+                "session_name": session_label,
+                "path": path,
+                "bytes_written": bytes_written,
+                "duration_ms": duration_ms,
+                "approval_state": approval_state,
+            }))
+            .map_err(|e| e.to_string())
+        }
+        "upload_file_to_session" => {
+            let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
+            let raw_local = args
+                .get("local_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Parameter `local_path` is required".to_string())?;
+            let raw_remote = args
+                .get("remote_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Parameter `remote_path` is required".to_string())?;
+            let explanation = args
+                .get("explanation")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("External MCP file upload")
+                .to_string();
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(180_000)
+                .clamp(5_000, 600_000);
+
+            let local_buf = expand_local_path(raw_local);
+            let local_meta = std::fs::metadata(&local_buf).map_err(|e| {
+                format!("Local source file '{}' is not accessible: {}", local_buf.display(), e)
+            })?;
+            if !local_meta.is_file() {
+                return Err(format!(
+                    "Local path '{}' is not a regular file (directories are not supported by upload_file_to_session).",
+                    local_buf.display()
+                ));
+            }
+            let total_bytes = local_meta.len();
+            let local_str = local_buf.to_string_lossy().to_string();
+            let remote_dest = resolve_upload_remote_dest(raw_remote, &local_buf);
+
+            let session_label = sess_cfg
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Local Host".to_string());
+            let sess_type = sess_cfg
+                .as_ref()
+                .map(|s| s.session_type.as_str())
+                .unwrap_or("local");
+            if !matches!(sess_type, "ssh" | "local" | "") {
+                return Err(format!(
+                    "File upload requires an SSH or Local session; session '{}' has type '{}'.",
+                    session_label, sess_type
+                ));
+            }
+
+            let (risk_level, risk_reason) = assess_remote_file_write_risk(&remote_dest);
+            let approval_mode = ws_snapshot
+                .approval_mode
+                .as_deref()
+                .unwrap_or("manual")
+                .to_string();
+            let needs_approval =
+                should_require_mcp_approval(&approval_mode, &risk_level, mcp_skip_approval);
+            let req_id = format!("mcp-upload-{}", uuid::Uuid::new_v4());
+            let action_summary = format!(
+                "upload {} -> {} ({} bytes)",
+                local_str, remote_dest, total_bytes
+            );
+            let approval_state = if needs_approval {
+                let approved = await_inbound_mcp_approval(
+                    mgr,
+                    app,
+                    &req_id,
+                    &resolved_sid,
+                    &session_label,
+                    &action_summary,
+                    &explanation,
+                    &risk_level,
+                    risk_reason.as_deref(),
+                    client_hint,
+                )
+                .await;
+                if !approved {
+                    return Err(format!(
+                        "Operator rejected or timed out Inbound MCP upload approval on '{}' for: {} -> {}",
+                        session_label, local_str, remote_dest
+                    ));
+                }
+                "manual_approved".to_string()
+            } else if mcp_skip_approval {
+                "auto_approved_mcp_bypass".to_string()
+            } else if approval_mode == "full" {
+                "auto_approved_full".to_string()
+            } else {
+                "auto_approved_safe".to_string()
+            };
+
+            let started = std::time::Instant::now();
+            match sess_type {
+                "local" | "" => {
+                    let src_c = local_buf.clone();
+                    let dst_c = expand_local_path(&remote_dest);
+                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        if let Some(parent) = dst_c.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                std::fs::create_dir_all(parent).map_err(|e| {
+                                    format!("Failed to create destination directory '{}': {}", parent.display(), e)
+                                })?;
+                            }
+                        }
+                        std::fs::copy(&src_c, &dst_c)
+                            .map(|_| ())
+                            .map_err(|e| format!("Failed copying local file: {}", e))
+                    })
+                    .await
+                    .map_err(|e| format!("Local copy task failed: {}", e))??;
+                }
+                "ssh" => {
+                    let sess = sess_cfg.ok_or_else(|| "SSH session config missing".to_string())?;
+                    let fm_state = app
+                        .try_state::<crate::file_manager::FileManagerState>()
+                        .ok_or_else(|| "FileManager state unavailable".to_string())?
+                        .inner()
+                        .clone();
+                    let app_bg = app.clone();
+                    let task_id = req_id.clone();
+                    let local_c = local_str.clone();
+                    let remote_c = remote_dest.clone();
+                    let upload_fut = tokio::task::spawn_blocking(move || {
+                        let resolved = crate::file_manager::resolve_sftp_session_with_vault(
+                            &app_bg, &sess, true,
+                        );
+                        crate::file_manager::upload_sftp_file(
+                            app_bg, fm_state, task_id, resolved, local_c, remote_c, false,
+                        )
+                    });
+                    match tokio::time::timeout(Duration::from_millis(timeout_ms), upload_fut).await
+                    {
+                        Ok(Ok(res)) => res?,
+                        Ok(Err(e)) => return Err(format!("SFTP upload task join error: {}", e)),
+                        Err(_) => {
+                            if let Some(fm) = app.try_state::<crate::file_manager::FileManagerState>() {
+                                fm.cancel_task(&req_id);
+                            }
+                            return Err(format!("SFTP upload timed out after {}ms", timeout_ms));
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let duration_ms = started.elapsed().as_millis() as u64;
+
+            let _ = app.emit(
+                "copilot-mirror-terminal-block",
+                crate::ai::CopilotMirrorBlockPayload {
+                    step_id: req_id,
+                    session_id: resolved_sid.clone(),
+                    command: action_summary,
+                    explanation: format!("[MCP: {}] {}", client_hint, explanation),
+                    risk_level,
+                    approval_state: approval_state.clone(),
+                    exit_code: 0,
+                    duration_ms,
+                    output: format!(
+                        "Uploaded {} -> {} ({} bytes in {}ms)",
+                        local_str, remote_dest, total_bytes, duration_ms
+                    ),
+                },
+            );
+
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "uploaded",
+                "session_id": resolved_sid,
+                "session_name": session_label,
+                "local_path": local_str.replace('\\', "/"),
+                "remote_path": remote_dest,
+                "bytes_transferred": total_bytes,
+                "duration_ms": duration_ms,
+                "approval_state": approval_state,
+            }))
+            .map_err(|e| e.to_string())
+        }
+        "download_file_from_session" => {
+            let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
+            let remote_src = args
+                .get("remote_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Parameter `remote_path` is required".to_string())?
+                .to_string();
+            let raw_local = args
+                .get("local_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Parameter `local_path` is required".to_string())?;
+            let explanation = args
+                .get("explanation")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("External MCP file download")
+                .to_string();
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(180_000)
+                .clamp(5_000, 600_000);
+
+            let local_dest_buf = resolve_download_local_dest(raw_local, &remote_src)?;
+            let local_dest_str = local_dest_buf.to_string_lossy().to_string();
+            let already_exists = local_dest_buf.exists();
+
+            let session_label = sess_cfg
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Local Host".to_string());
+            let sess_type = sess_cfg
+                .as_ref()
+                .map(|s| s.session_type.as_str())
+                .unwrap_or("local");
+            if !matches!(sess_type, "ssh" | "local" | "") {
+                return Err(format!(
+                    "File download requires an SSH or Local session; session '{}' has type '{}'.",
+                    session_label, sess_type
+                ));
+            }
+
+            let (risk_level, risk_reason) =
+                assess_local_file_write_risk(&local_dest_str, already_exists);
+            let approval_mode = ws_snapshot
+                .approval_mode
+                .as_deref()
+                .unwrap_or("manual")
+                .to_string();
+            let needs_approval =
+                should_require_mcp_approval(&approval_mode, &risk_level, mcp_skip_approval);
+            let req_id = format!("mcp-download-{}", uuid::Uuid::new_v4());
+            let action_summary = format!("download {} -> {}", remote_src, local_dest_str);
+            let approval_state = if needs_approval {
+                let approved = await_inbound_mcp_approval(
+                    mgr,
+                    app,
+                    &req_id,
+                    &resolved_sid,
+                    &session_label,
+                    &action_summary,
+                    &explanation,
+                    &risk_level,
+                    risk_reason.as_deref(),
+                    client_hint,
+                )
+                .await;
+                if !approved {
+                    return Err(format!(
+                        "Operator rejected or timed out Inbound MCP download approval on '{}' for: {} -> {}",
+                        session_label, remote_src, local_dest_str
+                    ));
+                }
+                "manual_approved".to_string()
+            } else if mcp_skip_approval {
+                "auto_approved_mcp_bypass".to_string()
+            } else if approval_mode == "full" {
+                "auto_approved_full".to_string()
+            } else {
+                "auto_approved_safe".to_string()
+            };
+
+            if let Some(parent) = local_dest_buf.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        format!(
+                            "Failed to create local destination directory '{}': {}",
+                            parent.display(),
+                            e
+                        )
+                    })?;
+                }
+            }
+
+            let started = std::time::Instant::now();
+            match sess_type {
+                "local" | "" => {
+                    let src_c = expand_local_path(&remote_src);
+                    let dst_c = local_dest_buf.clone();
+                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        std::fs::copy(&src_c, &dst_c)
+                            .map(|_| ())
+                            .map_err(|e| format!("Failed copying local file: {}", e))
+                    })
+                    .await
+                    .map_err(|e| format!("Local copy task failed: {}", e))??;
+                }
+                "ssh" => {
+                    let sess = sess_cfg.ok_or_else(|| "SSH session config missing".to_string())?;
+                    let fm_state = app
+                        .try_state::<crate::file_manager::FileManagerState>()
+                        .ok_or_else(|| "FileManager state unavailable".to_string())?
+                        .inner()
+                        .clone();
+                    let app_bg = app.clone();
+                    let task_id = req_id.clone();
+                    let remote_c = remote_src.clone();
+                    let local_c = local_dest_str.clone();
+                    let download_fut = tokio::task::spawn_blocking(move || {
+                        let resolved = crate::file_manager::resolve_sftp_session_with_vault(
+                            &app_bg, &sess, true,
+                        );
+                        crate::file_manager::download_sftp_file(
+                            app_bg, fm_state, task_id, resolved, remote_c, local_c, false,
+                        )
+                    });
+                    match tokio::time::timeout(Duration::from_millis(timeout_ms), download_fut)
+                        .await
+                    {
+                        Ok(Ok(res)) => res?,
+                        Ok(Err(e)) => return Err(format!("SFTP download task join error: {}", e)),
+                        Err(_) => {
+                            if let Some(fm) = app.try_state::<crate::file_manager::FileManagerState>() {
+                                fm.cancel_task(&req_id);
+                            }
+                            return Err(format!("SFTP download timed out after {}ms", timeout_ms));
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let bytes_transferred = std::fs::metadata(&local_dest_buf).map(|m| m.len()).unwrap_or(0);
+
+            let _ = app.emit(
+                "copilot-mirror-terminal-block",
+                crate::ai::CopilotMirrorBlockPayload {
+                    step_id: req_id,
+                    session_id: resolved_sid.clone(),
+                    command: action_summary,
+                    explanation: format!("[MCP: {}] {}", client_hint, explanation),
+                    risk_level,
+                    approval_state: approval_state.clone(),
+                    exit_code: 0,
+                    duration_ms,
+                    output: format!(
+                        "Downloaded {} -> {} ({} bytes in {}ms)",
+                        remote_src, local_dest_str, bytes_transferred, duration_ms
+                    ),
+                },
+            );
+
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "downloaded",
+                "session_id": resolved_sid,
+                "session_name": session_label,
+                "remote_path": remote_src,
+                "local_path": local_dest_str.replace('\\', "/"),
+                "bytes_transferred": bytes_transferred,
+                "duration_ms": duration_ms,
+                "approval_state": approval_state,
+            }))
+            .map_err(|e| e.to_string())
+        }
         "probe_switch_cli_help" => {
             let sid = args
                 .get("session_id")
@@ -1801,20 +3121,7 @@ async fn execute_inbound_mcp_tool(
                 .get("prefix")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let matched_sess = ws_snapshot
-                .sessions
-                .iter()
-                .find(|s| s.id == sid)
-                .or_else(|| {
-                    let sid_lower = sid.to_lowercase();
-                    ws_snapshot.sessions.iter().find(|s| {
-                        s.host
-                            .as_deref()
-                            .map(|h| h.trim().eq_ignore_ascii_case(&sid_lower))
-                            .unwrap_or(false)
-                            || s.name.trim().eq_ignore_ascii_case(&sid_lower)
-                    })
-                });
+            let matched_sess = find_best_mcp_session(&ws_snapshot, sid);
             let resolved_sid = matched_sess.map(|s| s.id.as_str()).unwrap_or(sid);
             let dm = crate::device::DeviceSessionManager::new();
             if !dm.has_session(resolved_sid) {
@@ -2208,6 +3515,21 @@ pub fn resolve_mcp_inbound_approval(
     Ok(inbound_state.resolve_approval(&request_id, approved))
 }
 
+#[tauri::command]
+pub fn resolve_mcp_open_session(
+    inbound_state: State<'_, InboundMcpServerManager>,
+    request_id: String,
+    response: Option<McpOpenSessionResponse>,
+    error: Option<String>,
+) -> Result<bool, String> {
+    let result = match (response, error) {
+        (Some(resp), None) => Ok(resp),
+        (_, Some(err)) => Err(err),
+        (None, None) => Err("Empty open-session response from Atermio UI".to_string()),
+    };
+    Ok(inbound_state.resolve_open_session(&request_id, result))
+}
+
 fn clamp_mcp_exec_timeout_ms(raw: Option<u64>) -> u64 {
     raw.unwrap_or(30_000).clamp(2_000, 180_000)
 }
@@ -2322,5 +3644,178 @@ mod tests {
         assert_eq!(clamp_mcp_exec_timeout_ms(Some(500)), 2_000);
         assert_eq!(clamp_mcp_exec_timeout_ms(Some(15_000)), 15_000);
         assert_eq!(clamp_mcp_exec_timeout_ms(Some(999_999)), 180_000);
+    }
+
+    #[test]
+    fn test_inbound_tools_catalog_includes_session_open_and_file_transfer_tools() {
+        let catalog = inbound_tools_catalog();
+        let arr = catalog.as_array().expect("catalog must be array");
+        let names: Vec<&str> = arr
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+            .collect();
+        for required in [
+            "list_terminal_sessions",
+            "open_terminal_session",
+            "read_terminal_context",
+            "execute_session_command",
+            "get_terminal_state",
+            "start_interactive_command",
+            "write_session_stdin",
+            "interrupt_session",
+            "list_remote_directory",
+            "read_remote_file",
+            "write_remote_file",
+            "upload_file_to_session",
+            "download_file_from_session",
+            "probe_switch_cli_help",
+            "search_ops_knowledge_base",
+            "read_ops_knowledge_doc",
+        ] {
+            assert!(
+                names.contains(&required),
+                "Missing Inbound MCP tool '{}' in catalog",
+                required
+            );
+        }
+    }
+
+    #[test]
+    fn test_file_transfer_risk_and_approval_policies() {
+        use crate::ai::RiskLevel;
+
+        assert_eq!(assess_remote_file_write_risk("/tmp/app.tar.gz").0, RiskLevel::Warning);
+        assert_eq!(assess_remote_file_write_risk("/etc/nginx/nginx.conf").0, RiskLevel::Critical);
+        assert_eq!(
+            assess_remote_file_write_risk("/home/ops/.ssh/authorized_keys").0,
+            RiskLevel::Critical
+        );
+
+        assert_eq!(assess_local_file_write_risk("/tmp/new.log", false).0, RiskLevel::Safe);
+        assert_eq!(assess_local_file_write_risk("/tmp/existing.log", true).0, RiskLevel::Warning);
+        assert_eq!(
+            assess_local_file_write_risk("C:\\Windows\\System32\\drivers\\etc\\hosts", false).0,
+            RiskLevel::Critical
+        );
+
+        // 3-tier approval matrix
+        assert!(should_require_mcp_approval("manual", &RiskLevel::Safe, false));
+        assert!(!should_require_mcp_approval("safe", &RiskLevel::Safe, false));
+        assert!(should_require_mcp_approval("safe", &RiskLevel::Warning, false));
+        assert!(!should_require_mcp_approval("full", &RiskLevel::Warning, false));
+        assert!(should_require_mcp_approval("full", &RiskLevel::Critical, false));
+        assert!(!should_require_mcp_approval("manual", &RiskLevel::Critical, true));
+    }
+
+    #[test]
+    fn test_upload_and_download_destination_resolution() {
+        let local_src = std::path::Path::new("/tmp/release-v1.tar.gz");
+        assert_eq!(
+            resolve_upload_remote_dest("/opt/deploy/", local_src),
+            "/opt/deploy/release-v1.tar.gz"
+        );
+        assert_eq!(
+            resolve_upload_remote_dest("/opt/deploy/custom.tgz", local_src),
+            "/opt/deploy/custom.tgz"
+        );
+
+        let dl_file = resolve_download_local_dest("/tmp/out.log", "/var/log/nginx/error.log")
+            .expect("explicit file destination");
+        assert_eq!(dl_file, std::path::PathBuf::from("/tmp/out.log"));
+
+        let dl_dir = resolve_download_local_dest("/tmp/downloads/", "/var/log/nginx/error.log")
+            .expect("directory destination appends remote filename");
+        assert_eq!(dl_dir, std::path::PathBuf::from("/tmp/downloads/error.log"));
+    }
+
+    #[test]
+    fn test_register_opened_session_in_workspace_avoids_sync_race() {
+        let mgr = InboundMcpServerManager::new();
+        mgr.sync_workspace(McpWorkspaceSyncPayload {
+            sessions: vec![crate::remote::RemoteSessionConfig {
+                id: "saved-prod-1".to_string(),
+                name: "Prod Web".to_string(),
+                session_type: "ssh".to_string(),
+                host: Some("10.0.2.200".to_string()),
+                port: Some(22),
+                user: Some("root".to_string()),
+                ..Default::default()
+            }],
+            open_session_ids: vec![],
+            active_session_id: None,
+            pane_snapshots: HashMap::new(),
+            approval_mode: Some("safe".to_string()),
+            privacy_masking: true,
+            kb_sources: vec![],
+            kb_enabled: true,
+        });
+
+        register_opened_session_in_workspace(
+            &mgr,
+            &McpOpenSessionResponse {
+                session_id: "active-999".to_string(),
+                saved_id: Some("saved-prod-1".to_string()),
+                name: "Prod Web".to_string(),
+                session_type: "ssh".to_string(),
+                host: Some("10.0.2.200".to_string()),
+                port: Some(22),
+                already_open: false,
+                focused: true,
+            },
+        );
+
+        let ws = mgr.workspace.lock().unwrap();
+        assert_eq!(ws.active_session_id.as_deref(), Some("active-999"));
+        assert!(ws.open_session_ids.contains(&"active-999".to_string()));
+        let resolved = resolve_mcp_session_id(&ws, &serde_json::json!({ "session_id": "active-999" }))
+            .expect("newly opened session must resolve immediately");
+        assert_eq!(resolved.0, "active-999");
+        assert_eq!(resolved.1.unwrap().host.as_deref(), Some("10.0.2.200"));
+    }
+
+    #[test]
+    fn test_resolve_mcp_session_id_prefers_credentials_and_open_tabs_for_duplicate_hosts() {
+        let ws = McpWorkspaceSyncPayload {
+            sessions: vec![
+                crate::remote::RemoteSessionConfig {
+                    id: "imported-no-auth".to_string(),
+                    name: "10.0.2.200".to_string(),
+                    session_type: "ssh".to_string(),
+                    host: Some("10.0.2.200".to_string()),
+                    port: Some(22),
+                    ..Default::default()
+                },
+                crate::remote::RemoteSessionConfig {
+                    id: "saved-with-auth".to_string(),
+                    name: "SSH: 10.0.2.200".to_string(),
+                    session_type: "ssh".to_string(),
+                    host: Some("10.0.2.200".to_string()),
+                    port: Some(22),
+                    user: Some("root".to_string()),
+                    password: Some("secret".to_string()),
+                    ..Default::default()
+                },
+            ],
+            open_session_ids: vec![],
+            active_session_id: None,
+            pane_snapshots: HashMap::new(),
+            approval_mode: Some("safe".to_string()),
+            privacy_masking: true,
+            kb_sources: vec![],
+            kb_enabled: true,
+        };
+
+        // Even though `imported-no-auth` appears first and has exact name == IP,
+        // headless resolution picks `saved-with-auth` because it has saved user + credentials.
+        let (sid, cfg) = resolve_mcp_session_id(&ws, &serde_json::json!({ "session_id": "10.0.2.200" }))
+            .expect("must resolve host 10.0.2.200");
+        assert_eq!(sid, "saved-with-auth");
+        assert_eq!(cfg.unwrap().name, "SSH: 10.0.2.200");
+
+        // Exact ID still wins unconditionally when explicitly passed
+        let (exact_sid, _) =
+            resolve_mcp_session_id(&ws, &serde_json::json!({ "session_id": "imported-no-auth" }))
+                .expect("exact id must resolve");
+        assert_eq!(exact_sid, "imported-no-auth");
     }
 }

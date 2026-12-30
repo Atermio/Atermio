@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   assignSessionToLeaf,
+  computePaneUnsplitTransition,
   computeSessionCloseTransition,
   computeSplitLayout,
   createPresetSplitTree,
@@ -189,5 +190,33 @@ describe('splitTree (unlimited Windows-Terminal-style BSP split engine)', () => 
     expect(tLast.remainingSessionIds).toEqual([]);
     expect(tLast.nextSplitTree).toBeNull();
     expect(tLast.nextActiveSessionId).toBeNull();
+  });
+
+  it('unsplits a pane without closing its underlying session tab and focuses neighbor when needed', () => {
+    // 3-pane split: s1 | (s2 / s3)
+    let tree: SplitNode | null = splitLeafBySessionId(null, 's1', 's2', 'right');
+    tree = splitLeafBySessionId(tree, 's2', 's3', 'down');
+
+    // Unsplitting focused pane s2 collapses s2 into sibling s3 and focuses s3
+    const u1 = computePaneUnsplitTransition(tree, 's2', 's2');
+    expect(u1.nextSplitTree).not.toBeNull();
+    expect(getSplitTreeSessionIds(u1.nextSplitTree)).toEqual(['s1', 's3']);
+    expect(u1.nextActiveSessionId).toBe('s3');
+    expect(computeSplitLayout(u1.nextSplitTree!).paneRectBySessionId.get('s3')).toEqual({
+      x: 50,
+      y: 0,
+      w: 50,
+      h: 100,
+    });
+
+    // Unsplitting an unfocused pane s3 while focused on s1 exits split mode cleanly and preserves s1 focus
+    const u2 = computePaneUnsplitTransition(u1.nextSplitTree, 's1', 's3');
+    expect(u2.nextSplitTree).toBeNull();
+    expect(u2.nextActiveSessionId).toBe('s1');
+
+    // Unsplitting focused pane in 2-pane split exits split mode and focuses remaining neighbor
+    const u3 = computePaneUnsplitTransition(u1.nextSplitTree, 's3', 's3');
+    expect(u3.nextSplitTree).toBeNull();
+    expect(u3.nextActiveSessionId).toBe('s1');
   });
 });
