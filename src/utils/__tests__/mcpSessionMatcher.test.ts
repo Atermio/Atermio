@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SavedSession, Session } from '../../types';
-import { matchMcpOpenSessionTarget } from '../mcpSessionMatcher';
+import { matchMcpCloseSessionTarget, matchMcpOpenSessionTarget } from '../mcpSessionMatcher';
 
 const savedSessions: SavedSession[] = [
   {
@@ -76,10 +76,22 @@ describe('matchMcpOpenSessionTarget', () => {
     });
     expect(reusedBySavedId).toEqual({ kind: 'reuse_open', session: openSessions[0] });
 
+    const forcedAmbiguous = matchMcpOpenSessionTarget({
+      activeSessions: openSessions,
+      savedSessions,
+      target: '10.0.2.200',
+      forceNewTab: true,
+    });
+    expect(forcedAmbiguous.kind).toBe('error');
+    if (forcedAmbiguous.kind === 'error') {
+      expect(forcedAmbiguous.message).toContain('Ambiguous');
+    }
+
     const forced = matchMcpOpenSessionTarget({
       activeSessions: openSessions,
       savedSessions,
       target: '10.0.2.200',
+      user: 'root',
       forceNewTab: true,
     });
     expect(forced).toEqual({ kind: 'open_saved', saved: savedSessions[0] });
@@ -198,5 +210,96 @@ describe('matchMcpOpenSessionTarget', () => {
       target: '10.0.2.200',
     });
     expect(matched).toEqual({ kind: 'open_saved', saved: duplicateHostSaved[0] });
+  });
+
+  it('returns an explicit ambiguity error when two distinct hosts share the same name and credential readiness', () => {
+    const identicalNameSaved: SavedSession[] = [
+      {
+        id: 'saved-prod-a',
+        name: 'Prod Web',
+        type: 'ssh',
+        host: '10.0.2.200',
+        port: 22,
+        user: 'root',
+        password: 'pw1',
+        savedAt: 1700000001000,
+      },
+      {
+        id: 'saved-prod-b',
+        name: 'Prod Web',
+        type: 'ssh',
+        host: '10.0.2.201',
+        port: 22,
+        user: 'root',
+        password: 'pw2',
+        savedAt: 1700000002000,
+      },
+    ];
+
+    const res = matchMcpOpenSessionTarget({
+      activeSessions: [],
+      savedSessions: identicalNameSaved,
+      target: 'Prod Web',
+    });
+    expect(res.kind).toBe('error');
+    if (res.kind === 'error') {
+      expect(res.message).toContain('Ambiguous');
+      expect(res.message).toContain('10.0.2.200');
+      expect(res.message).toContain('10.0.2.201');
+    }
+
+    // Exact session_id or unique host resolves cleanly
+    expect(
+      matchMcpOpenSessionTarget({
+        activeSessions: [],
+        savedSessions: identicalNameSaved,
+        target: 'saved-prod-b',
+      })
+    ).toEqual({ kind: 'open_saved', saved: identicalNameSaved[1] });
+  });
+
+  it('matches open tabs strictly for close_terminal_session and flags ambiguous duplicate open names', () => {
+    const duplicateOpen: Session[] = [
+      {
+        id: 'active-prod-a',
+        name: 'Prod Web',
+        type: 'ssh',
+        host: '10.0.2.200',
+        port: 22,
+        user: 'root',
+        active: true,
+      },
+      {
+        id: 'active-prod-b',
+        name: 'Prod Web',
+        type: 'ssh',
+        host: '10.0.2.201',
+        port: 22,
+        user: 'root',
+        active: false,
+      },
+    ];
+
+    const ambiguous = matchMcpCloseSessionTarget({
+      activeSessions: duplicateOpen,
+      target: 'Prod Web',
+    });
+    expect(ambiguous.kind).toBe('error');
+    if (ambiguous.kind === 'error') {
+      expect(ambiguous.message).toContain('Ambiguous');
+    }
+
+    expect(
+      matchMcpCloseSessionTarget({
+        activeSessions: duplicateOpen,
+        target: 'active-prod-b',
+      })
+    ).toEqual({ kind: 'close_open', session: duplicateOpen[1] });
+
+    const notOpen = matchMcpCloseSessionTarget({
+      activeSessions: duplicateOpen,
+      target: '10.0.2.250',
+    });
+    expect(notOpen.kind).toBe('error');
   });
 });

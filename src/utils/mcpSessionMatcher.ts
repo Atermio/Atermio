@@ -20,10 +20,21 @@ export interface McpOpenSessionResponsePayload {
   focused: boolean;
 }
 
+export interface McpCloseSessionRequestPayload {
+  request_id: string;
+  target: string;
+  user?: string | null;
+  port?: number | null;
+}
+
 export type McpOpenSessionMatch =
   | { kind: 'reuse_open'; session: Session }
   | { kind: 'open_saved'; saved: SavedSession }
   | { kind: 'create_local' }
+  | { kind: 'error'; message: string };
+
+export type McpCloseSessionMatch =
+  | { kind: 'close_open'; session: Session }
   | { kind: 'error'; message: string };
 
 const CLI_SESSION_TYPES = new Set(['local', 'ssh', 'telnet', 'serial']);
@@ -96,6 +107,84 @@ function matchesTargetExact(
   return 0;
 }
 
+function endpointKey(sess: {
+  type?: string;
+  host?: string;
+  port?: number;
+  user?: string;
+  serialPort?: string;
+}): string {
+  const defaultPort = sess.type === 'ssh' ? 22 : sess.type === 'telnet' ? 23 : 0;
+  return [
+    (sess.type || '').trim().toLowerCase(),
+    (sess.host || '').trim().toLowerCase(),
+    String(sess.port ?? defaultPort),
+    (sess.user || '').trim().toLowerCase(),
+    (sess.serialPort || '').trim().toLowerCase(),
+  ].join('|');
+}
+
+function formatCandidateLabel(sess: {
+  id: string;
+  name?: string;
+  type?: string;
+  host?: string;
+  port?: number;
+  user?: string;
+  serialPort?: string;
+}): string {
+  const name = (sess.name || sess.host || sess.id).trim();
+  if (sess.host) {
+    const userPart = sess.user ? `${sess.user}@` : '';
+    const portPart = sess.port ? `:${sess.port}` : '';
+    return `${name} (${userPart}${sess.host}${portPart}) [id:${sess.id}]`;
+  }
+  if (sess.serialPort) {
+    return `${name} (${sess.serialPort}) [id:${sess.id}]`;
+  }
+  return `${name} [id:${sess.id}]`;
+}
+
+function pickUniqueTopScored<
+  T extends {
+    id: string;
+    name?: string;
+    type?: string;
+    host?: string;
+    port?: number;
+    user?: string;
+    serialPort?: string;
+  },
+>(
+  candidates: Array<{ item: T; score: number }>,
+  rawTarget: string,
+  scopeLabel: string
+): { kind: 'match'; item: T } | { kind: 'none' } | { kind: 'ambiguous'; message: string } {
+  if (candidates.length === 0) return { kind: 'none' };
+  let topScore = -1;
+  let topItems: T[] = [];
+  for (const c of candidates) {
+    if (c.score > topScore) {
+      topScore = c.score;
+      topItems = [c.item];
+    } else if (c.score === topScore) {
+      topItems.push(c.item);
+    }
+  }
+  if (topItems.length > 1) {
+    const firstKey = endpointKey(topItems[0]);
+    const hasDistinctEndpoints = topItems.slice(1).some((item) => endpointKey(item) !== firstKey);
+    if (hasDistinctEndpoints) {
+      const desc = topItems.slice(0, 5).map(formatCandidateLabel).join(', ');
+      return {
+        kind: 'ambiguous',
+        message: `Ambiguous target '${rawTarget}' matched multiple distinct ${scopeLabel}: ${desc}. Specify an exact session_id or disambiguate with host/user/port.`,
+      };
+    }
+  }
+  return { kind: 'match', item: topItems[0] };
+}
+
 /**
  * Resolves an Inbound MCP `open_terminal_session` target (session_id, host IP/hostname, name, or 'local')
  * deterministically against currently open tabs and saved sessions.
@@ -131,32 +220,40 @@ export function matchMcpOpenSessionTarget(params: {
 
   // 1. Reuse an already-open CLI tab when forceNewTab is false
   if (!forceNewTab) {
-    let bestOpen: { session: Session; score: number } | null = null;
+    const openCandidates: Array<{ item: Session; score: number }> = [];
     for (const s of params.activeSessions) {
       if (!isCliSessionType(s.type)) continue;
       if (!matchesUserAndPort(s, params.user, params.port)) continue;
       const score = matchesTargetExact(s, targetLower);
-      if (score > 0 && (!bestOpen || score > bestOpen.score)) {
-        bestOpen = { session: s, score };
+      if (score > 0) {
+        openCandidates.push({ item: s, score });
       }
     }
-    if (bestOpen) {
-      return { kind: 'reuse_open', session: bestOpen.session };
+    const openPicked = pickUniqueTopScored(openCandidates, rawTarget, 'open CLI tabs');
+    if (openPicked.kind === 'ambiguous') {
+      return { kind: 'error', message: openPicked.message };
+    }
+    if (openPicked.kind === 'match') {
+      return { kind: 'reuse_open', session: openPicked.item };
     }
   }
 
   // 2. Match saved CLI sessions by exact ID / name / host / serialPort
-  let bestSaved: { saved: SavedSession; score: number } | null = null;
+  const savedCandidates: Array<{ item: SavedSession; score: number }> = [];
   for (const s of params.savedSessions) {
     if (!isCliSessionType(s.type)) continue;
     if (!matchesUserAndPort(s, params.user, params.port)) continue;
     const score = matchesTargetExact(s, targetLower);
-    if (score > 0 && (!bestSaved || score > bestSaved.score)) {
-      bestSaved = { saved: s, score };
+    if (score > 0) {
+      savedCandidates.push({ item: s, score });
     }
   }
-  if (bestSaved) {
-    return { kind: 'open_saved', saved: bestSaved.saved };
+  const savedPicked = pickUniqueTopScored(savedCandidates, rawTarget, 'saved CLI sessions');
+  if (savedPicked.kind === 'ambiguous') {
+    return { kind: 'error', message: savedPicked.message };
+  }
+  if (savedPicked.kind === 'match') {
+    return { kind: 'open_saved', saved: savedPicked.item };
   }
 
   // 3. Unique case-insensitive substring fallback on saved CLI sessions
@@ -173,7 +270,7 @@ export function matchMcpOpenSessionTarget(params: {
   if (partialMatches.length > 1) {
     const names = partialMatches
       .slice(0, 5)
-      .map((s) => `${s.name}${s.host ? ` (${s.host})` : ''}`)
+      .map(formatCandidateLabel)
       .join(', ');
     return {
       kind: 'error',
@@ -195,5 +292,43 @@ export function matchMcpOpenSessionTarget(params: {
   return {
     kind: 'error',
     message: `No saved or open CLI session matched '${rawTarget}'. Call list_terminal_sessions first to inspect available hosts.`,
+  };
+}
+
+/**
+ * Resolves an Inbound MCP `close_terminal_session` target strictly against currently open tabs.
+ */
+export function matchMcpCloseSessionTarget(params: {
+  activeSessions: Session[];
+  target: string;
+  user?: string | null;
+  port?: number | null;
+}): McpCloseSessionMatch {
+  const rawTarget = (params.target || '').trim();
+  if (!rawTarget) {
+    return {
+      kind: 'error',
+      message: 'Target session_id, host, or name is required to close a terminal session.',
+    };
+  }
+  const targetLower = rawTarget.toLowerCase();
+  const candidates: Array<{ item: Session; score: number }> = [];
+  for (const s of params.activeSessions) {
+    if (!matchesUserAndPort(s, params.user, params.port)) continue;
+    const score = matchesTargetExact(s, targetLower);
+    if (score > 0) {
+      candidates.push({ item: s, score });
+    }
+  }
+  const picked = pickUniqueTopScored(candidates, rawTarget, 'open terminal tabs');
+  if (picked.kind === 'ambiguous') {
+    return { kind: 'error', message: picked.message };
+  }
+  if (picked.kind === 'match') {
+    return { kind: 'close_open', session: picked.item };
+  }
+  return {
+    kind: 'error',
+    message: `No open terminal session matched '${rawTarget}'. Call list_terminal_sessions to inspect open tabs.`,
   };
 }

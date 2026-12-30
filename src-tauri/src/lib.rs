@@ -3326,6 +3326,7 @@ pub fn run() {
             mcp::sync_mcp_workspace_state,
             mcp::resolve_mcp_inbound_approval,
             mcp::resolve_mcp_open_session,
+            mcp::resolve_mcp_close_session,
             execute_system_command,
             cancel_system_command,
             get_tab_completions,

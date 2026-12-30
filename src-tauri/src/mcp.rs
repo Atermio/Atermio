@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -599,7 +599,51 @@ pub struct McpOpenSessionResponse {
     pub focused: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpCloseSessionRequest {
+    pub request_id: String,
+    pub target: String,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpCloseSessionResponse {
+    pub session_id: String,
+    #[serde(default)]
+    pub saved_id: Option<String>,
+    pub name: String,
+    pub session_type: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default = "default_true")]
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOperationRecord {
+    pub operation_id: String,
+    pub tool: String,
+    pub session_id: String,
+    pub session_name: String,
+    pub target_summary: String,
+    pub status: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+const MAX_TRACKED_MCP_OPERATIONS: usize = 200;
+
 type OpenSessionWaiterMap = HashMap<String, tokio::sync::oneshot::Sender<Result<McpOpenSessionResponse, String>>>;
+type CloseSessionWaiterMap = HashMap<String, tokio::sync::oneshot::Sender<Result<McpCloseSessionResponse, String>>>;
 
 struct InboundServerRuntime {
     config: InboundMcpConfig,
@@ -615,6 +659,8 @@ pub struct InboundMcpServerManager {
     workspace: Arc<Mutex<McpWorkspaceSyncPayload>>,
     approval_waiters: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
     open_session_waiters: Arc<Mutex<OpenSessionWaiterMap>>,
+    close_session_waiters: Arc<Mutex<CloseSessionWaiterMap>>,
+    operations: Arc<Mutex<VecDeque<McpOperationRecord>>>,
 }
 
 impl Default for InboundMcpServerManager {
@@ -742,6 +788,8 @@ impl InboundMcpServerManager {
             workspace: Arc::new(Mutex::new(McpWorkspaceSyncPayload::default())),
             approval_waiters: Arc::new(Mutex::new(HashMap::new())),
             open_session_waiters: Arc::new(Mutex::new(HashMap::new())),
+            close_session_waiters: Arc::new(Mutex::new(HashMap::new())),
+            operations: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -777,6 +825,49 @@ impl InboundMcpServerManager {
         }
     }
 
+    pub fn resolve_close_session(
+        &self,
+        request_id: &str,
+        result: Result<McpCloseSessionResponse, String>,
+    ) -> bool {
+        let mut map = self
+            .close_session_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = map.remove(request_id) {
+            let _ = tx.send(result);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get_operation(&self, op_id: &str) -> Option<McpOperationRecord> {
+        let ops = self.operations.lock().unwrap_or_else(|e| e.into_inner());
+        ops.iter().rev().find(|r| r.operation_id == op_id).cloned()
+    }
+
+    pub fn upsert_operation(&self, record: McpOperationRecord) {
+        let mut ops = self.operations.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = ops.iter_mut().find(|r| r.operation_id == record.operation_id) {
+            *existing = record;
+            return;
+        }
+        ops.push_back(record);
+        while ops.len() > MAX_TRACKED_MCP_OPERATIONS {
+            ops.pop_front();
+        }
+    }
+
+    pub fn list_recent_operations(&self, limit: usize) -> Vec<McpOperationRecord> {
+        let ops = self.operations.lock().unwrap_or_else(|e| e.into_inner());
+        ops.iter().rev().take(limit).cloned().collect()
+    }
+
+    pub fn operations_count(&self) -> usize {
+        self.operations.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Signals the local Inbound MCP HTTP server to shut down and unblocks any pending approval waiters.
     pub fn stop(&self) {
         {
@@ -795,6 +886,13 @@ impl InboundMcpServerManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for (_, tx) in open_waiters.drain() {
+            let _ = tx.send(Err("Inbound MCP server stopped".to_string()));
+        }
+        let mut close_waiters = self
+            .close_session_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, tx) in close_waiters.drain() {
             let _ = tx.send(Err("Inbound MCP server stopped".to_string()));
         }
     }
@@ -944,6 +1042,60 @@ fn inbound_tools_catalog() -> serde_json::Value {
             }
         },
         {
+            "name": "close_terminal_session",
+            "description": "Close an open CLI terminal session tab in Atermio and release its backend PTY/SSH/SFTP/device resources (completing the open -> operate -> close lifecycle).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target open session ID, host IP/hostname, or session name. Omit to close the currently active session tab."
+                    },
+                    "host": {
+                        "type": "string",
+                        "description": "Optional host IP or hostname alias (used if session_id is omitted)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional open session name alias (used if session_id and host are omitted)."
+                    },
+                    "user": {
+                        "type": "string",
+                        "description": "Optional username to disambiguate when multiple open tabs share the same host or name."
+                    },
+                    "port": {
+                        "type": "integer",
+                        "description": "Optional port to disambiguate when multiple open tabs share the same host or name."
+                    }
+                }
+            }
+        },
+        {
+            "name": "get_mcp_server_policy",
+            "description": "Read-only introspection of Atermio Inbound MCP Server security and execution policies: current approval_mode, skip_approval flag, risk approval matrix, privacy_masking_enabled, approval timeout bounds, and session counts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "get_mcp_operation_status",
+            "description": "Inspect the status and cached outcome of a tracked mutating/command operation by `operation_id`, or list recent tracked operations (bounded to last 200) to safely recover after client disconnect or timeout without duplicate execution.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation_id": {
+                        "type": "string",
+                        "description": "Specific operation_id passed to or returned by execute_session_command / write_remote_file / upload_file_to_session / download_file_from_session."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "When operation_id is omitted, maximum number of recent operations to return (default 20, range 1-50)."
+                    }
+                }
+            }
+        },
+        {
             "name": "read_terminal_context",
             "description": "Read the live terminal screen/stream output snapshot for a specific session_id (or the currently active session tab if omitted), with ANSI stripping and privacy masking.",
             "inputSchema": {
@@ -981,6 +1133,14 @@ fn inbound_tools_catalog() -> serde_json::Value {
                     "timeout_ms": {
                         "type": "integer",
                         "description": "Maximum milliseconds to wait before returning live terminal state if the command blocks on an interactive prompt (default 30000, range 2000-180000)."
+                    },
+                    "approval_timeout_ms": {
+                        "type": "integer",
+                        "description": "Optional shorter operator approval wait timeout in milliseconds (default 180000, range 1000-180000; fails closed as rejected on timeout)."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "description": "Optional caller-provided idempotency key. Re-submitting a completed operation_id returns the cached outcome instead of re-executing."
                     }
                 },
                 "required": ["command"]
@@ -1020,6 +1180,10 @@ fn inbound_tools_catalog() -> serde_json::Value {
                     "explanation": {
                         "type": "string",
                         "description": "Concise operational purpose shown in the approval & audit card."
+                    },
+                    "approval_timeout_ms": {
+                        "type": "integer",
+                        "description": "Optional shorter operator approval wait timeout in milliseconds (default 180000, range 1000-180000; fails closed as rejected on timeout)."
                     }
                 },
                 "required": ["command"]
@@ -1046,6 +1210,10 @@ fn inbound_tools_catalog() -> serde_json::Value {
                     "wait_ms": {
                         "type": "integer",
                         "description": "Milliseconds to wait for output or command completion before returning snapshot (default 600, max 10000)."
+                    },
+                    "approval_timeout_ms": {
+                        "type": "integer",
+                        "description": "Optional shorter operator approval wait timeout in milliseconds when risky stdin requires approval (default 180000, range 1000-180000; fails closed)."
                     }
                 },
                 "required": ["data"]
@@ -1132,6 +1300,14 @@ fn inbound_tools_catalog() -> serde_json::Value {
                     "explanation": {
                         "type": "string",
                         "description": "Concise operational purpose shown in the approval & audit card."
+                    },
+                    "approval_timeout_ms": {
+                        "type": "integer",
+                        "description": "Optional shorter operator approval wait timeout in milliseconds (default 180000, range 1000-180000; fails closed)."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "description": "Optional caller-provided idempotency key. Re-submitting a completed operation_id returns the cached outcome without re-writing."
                     }
                 },
                 "required": ["path", "content"]
@@ -1162,6 +1338,14 @@ fn inbound_tools_catalog() -> serde_json::Value {
                     "timeout_ms": {
                         "type": "integer",
                         "description": "Maximum transfer timeout in milliseconds (default 180000, range 5000-600000)."
+                    },
+                    "approval_timeout_ms": {
+                        "type": "integer",
+                        "description": "Optional shorter operator approval wait timeout in milliseconds (default 180000, range 1000-180000; fails closed)."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "description": "Optional caller-provided idempotency key. Re-submitting a completed operation_id returns the cached outcome without re-uploading."
                     }
                 },
                 "required": ["local_path", "remote_path"]
@@ -1192,6 +1376,14 @@ fn inbound_tools_catalog() -> serde_json::Value {
                     "timeout_ms": {
                         "type": "integer",
                         "description": "Maximum transfer timeout in milliseconds (default 180000, range 5000-600000)."
+                    },
+                    "approval_timeout_ms": {
+                        "type": "integer",
+                        "description": "Optional shorter operator approval wait timeout in milliseconds (default 180000, range 1000-180000; fails closed)."
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "description": "Optional caller-provided idempotency key. Re-submitting a completed operation_id returns the cached outcome without re-downloading."
                     }
                 },
                 "required": ["remote_path", "local_path"]
@@ -1273,20 +1465,96 @@ fn session_has_auth(s: &crate::remote::RemoteSessionConfig) -> bool {
             .unwrap_or(false)
 }
 
+fn session_endpoint_key(
+    s: &crate::remote::RemoteSessionConfig,
+) -> (String, String, u16, String, String) {
+    let default_port = match s.session_type.as_str() {
+        "ssh" => 22,
+        "telnet" => 23,
+        _ => 0,
+    };
+    (
+        s.session_type.trim().to_ascii_lowercase(),
+        s.host
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        s.port.unwrap_or(default_port),
+        s.user
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        s.serial_port
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+    )
+}
+
+fn format_mcp_approval_session_label(
+    resolved_sid: &str,
+    sess: Option<&crate::remote::RemoteSessionConfig>,
+) -> String {
+    let Some(s) = sess else {
+        return format!("Local Host Shell [id:{}]", resolved_sid);
+    };
+    let name = if s.name.trim().is_empty() {
+        s.host.as_deref().unwrap_or(resolved_sid).trim()
+    } else {
+        s.name.trim()
+    };
+    match s.session_type.as_str() {
+        "ssh" | "telnet" => {
+            if let Some(host) = s.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+                let user_prefix = s
+                    .user
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(|u| format!("{}@", u))
+                    .unwrap_or_default();
+                let port_suffix = s
+                    .port
+                    .filter(|p| *p > 0)
+                    .map(|p| format!(":{}", p))
+                    .unwrap_or_default();
+                return format!("{} ({}{}{}) [id:{}]", name, user_prefix, host, port_suffix, s.id);
+            }
+        }
+        "serial" => {
+            if let Some(sp) = s
+                .serial_port
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                return format!("{} ({}) [id:{}]", name, sp, s.id);
+            }
+        }
+        _ => {}
+    }
+    format!("{} [id:{}]", name, s.id)
+}
+
 fn find_best_mcp_session<'a>(
     ws: &'a McpWorkspaceSyncPayload,
     target: &str,
-) -> Option<&'a crate::remote::RemoteSessionConfig> {
+) -> Result<Option<&'a crate::remote::RemoteSessionConfig>, String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
-        return None;
+        return Ok(None);
     }
     if let Some(exact_id) = ws.sessions.iter().find(|s| s.id == trimmed) {
-        return Some(exact_id);
+        return Ok(Some(exact_id));
     }
 
     let target_lower = trimmed.to_lowercase();
-    let mut best: Option<(&crate::remote::RemoteSessionConfig, i32)> = None;
+    let mut best_score: Option<i32> = None;
+    let mut top_candidates: Vec<&crate::remote::RemoteSessionConfig> = Vec::new();
+
     for s in &ws.sessions {
         let host_match = s
             .host
@@ -1324,11 +1592,44 @@ fn find_best_mcp_session<'a>(
                 score += 40;
             }
         }
-        if best.map(|(_, b)| score > b).unwrap_or(true) {
-            best = Some((s, score));
+        match best_score {
+            None => {
+                best_score = Some(score);
+                top_candidates.push(s);
+            }
+            Some(cur) if score > cur => {
+                best_score = Some(score);
+                top_candidates.clear();
+                top_candidates.push(s);
+            }
+            Some(cur) if score == cur => {
+                top_candidates.push(s);
+            }
+            _ => {}
         }
     }
-    best.map(|(s, _)| s)
+
+    if top_candidates.len() > 1 {
+        let first_key = session_endpoint_key(top_candidates[0]);
+        let has_distinct_endpoints = top_candidates
+            .iter()
+            .skip(1)
+            .any(|c| session_endpoint_key(c) != first_key);
+        if has_distinct_endpoints {
+            let desc = top_candidates
+                .iter()
+                .take(5)
+                .map(|c| format_mcp_approval_session_label(&c.id, Some(c)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "Ambiguous session target '{}' matched multiple distinct hosts with equal priority: {}. Specify an exact `session_id` from list_terminal_sessions to avoid targeting the wrong host.",
+                trimmed, desc
+            ));
+        }
+    }
+
+    Ok(top_candidates.into_iter().next())
 }
 
 fn resolve_mcp_session_id(
@@ -1343,10 +1644,10 @@ fn resolve_mcp_session_id(
         .map(str::to_string)
         .or_else(|| ws.active_session_id.clone());
 
-    let sess_cfg = target_id
-        .as_deref()
-        .and_then(|sid| find_best_mcp_session(ws, sid))
-        .cloned();
+    let sess_cfg = match target_id.as_deref() {
+        Some(sid) => find_best_mcp_session(ws, sid)?.cloned(),
+        None => None,
+    };
 
     if target_id.is_some() && sess_cfg.is_none() {
         return Err(format!(
@@ -1374,6 +1675,7 @@ fn sanitize_live_snapshot_json(
     }
     serde_json::json!({
         "unified_pty_active": true,
+        "privacy_masked": privacy_masking,
         "phase": snap.state.phase,
         "is_busy": snap.is_busy,
         "active_depth": snap.state.active_depth,
@@ -1693,6 +1995,217 @@ async fn await_inbound_mcp_open_session(
     }
 }
 
+fn unregister_closed_session_in_workspace(
+    mgr: &InboundMcpServerManager,
+    closed: &McpCloseSessionResponse,
+) {
+    let mut ws = mgr.workspace.lock().unwrap_or_else(|e| e.into_inner());
+    ws.open_session_ids.retain(|id| id != &closed.session_id);
+    ws.pane_snapshots.remove(&closed.session_id);
+    if ws.active_session_id.as_deref() == Some(closed.session_id.as_str()) {
+        ws.active_session_id = ws.open_session_ids.first().cloned();
+    }
+    if closed.saved_id.is_some() || closed.session_id.starts_with("active-") || closed.session_id.starts_with("local-") {
+        ws.sessions.retain(|s| s.id != closed.session_id);
+    }
+}
+
+async fn await_inbound_mcp_close_session(
+    mgr: &InboundMcpServerManager,
+    app: &AppHandle,
+    req: McpCloseSessionRequest,
+) -> Result<McpCloseSessionResponse, String> {
+    let req_id = req.request_id.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<McpCloseSessionResponse, String>>();
+    {
+        let mut map = mgr
+            .close_session_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(req_id.clone(), tx);
+    }
+    if let Err(e) = app.emit("mcp-inbound-close-session-req", req) {
+        let mut map = mgr
+            .close_session_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&req_id);
+        return Err(format!("Failed emitting close-session event to Atermio UI: {}", e));
+    }
+    match tokio::time::timeout(Duration::from_secs(8), rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("Atermio UI closed close-session channel unexpectedly".to_string()),
+        Err(_) => {
+            let mut map = mgr
+                .close_session_waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&req_id);
+            Err("Timed out waiting for Atermio UI to close the terminal session tab".to_string())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpApprovalOutcome {
+    Approved,
+    Rejected,
+    TimedOut,
+}
+
+fn clamp_mcp_approval_timeout_ms(raw: Option<u64>) -> u64 {
+    raw.unwrap_or(180_000).clamp(1_000, 180_000)
+}
+
+fn check_open_tab_still_alive(
+    live_ws: &McpWorkspaceSyncPayload,
+    resolved_sid: &str,
+    approval_label: &str,
+    was_open_tab: bool,
+) -> Result<(), String> {
+    if was_open_tab && !live_ws.open_session_ids.iter().any(|id| id == resolved_sid) {
+        return Err(format!(
+            "Aborted after approval: target session '{}' was closed while waiting for operator approval. Refusing to reconnect in background or target another tab.",
+            approval_label
+        ));
+    }
+    Ok(())
+}
+
+fn verify_session_still_open_after_approval(
+    mgr: &InboundMcpServerManager,
+    app: &AppHandle,
+    resolved_sid: &str,
+    approval_label: &str,
+    was_open_tab: bool,
+    require_upty: bool,
+) -> Result<(), String> {
+    let live_ws = mgr.workspace.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    check_open_tab_still_alive(&live_ws, resolved_sid, approval_label, was_open_tab)?;
+    if require_upty {
+        let upty_alive = app
+            .try_state::<crate::pty_shell::UnifiedPtyManager>()
+            .map(|m| m.has_session(resolved_sid))
+            .unwrap_or(false);
+        if !upty_alive {
+            return Err(format!(
+                "Aborted after approval: Unified Real PTY for '{}' is no longer active.",
+                approval_label
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+enum McpOperationStart {
+    Replay(String),
+    Proceed(String),
+}
+
+fn format_replayed_operation_result(existing: &McpOperationRecord) -> String {
+    if existing.status == "completed" {
+        if let Some(ref cached) = existing.result_text {
+            if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(cached) {
+                if let Some(obj) = parsed.as_object_mut() {
+                    obj.insert(
+                        "replayed_from_operation_id".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                    obj.insert(
+                        "operation_id".to_string(),
+                        serde_json::Value::String(existing.operation_id.clone()),
+                    );
+                    if let Ok(pretty) = serde_json::to_string_pretty(&parsed) {
+                        return pretty;
+                    }
+                }
+            }
+            return format!(
+                "[Replayed from completed operation_id: {}]\n{}",
+                existing.operation_id, cached
+            );
+        }
+    }
+    serde_json::to_string_pretty(&serde_json::json!({
+        "status": existing.status,
+        "operation_id": existing.operation_id,
+        "tool": existing.tool,
+        "session_id": existing.session_id,
+        "session_name": existing.session_name,
+        "replayed_from_operation_id": true,
+        "note": "Operation with this operation_id is already in progress. Call get_mcp_operation_status to check completion."
+    }))
+    .unwrap_or_else(|_| format!("Operation '{}' is already {}", existing.operation_id, existing.status))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn begin_tracked_mcp_operation(
+    mgr: &InboundMcpServerManager,
+    explicit_op_id: Option<&str>,
+    prefix: &str,
+    tool: &str,
+    session_id: &str,
+    session_name: &str,
+    target_summary: &str,
+    initial_status: &str,
+) -> McpOperationStart {
+    let cleaned = explicit_op_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(id) = cleaned {
+        if let Some(existing) = mgr.get_operation(id) {
+            if matches!(
+                existing.status.as_str(),
+                "completed" | "running" | "pending_approval"
+            ) {
+                return McpOperationStart::Replay(format_replayed_operation_result(&existing));
+            }
+        }
+    }
+    let op_id = cleaned
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}-{}", prefix, uuid::Uuid::new_v4()));
+    let now = now_epoch_ms();
+    mgr.upsert_operation(McpOperationRecord {
+        operation_id: op_id.clone(),
+        tool: tool.to_string(),
+        session_id: session_id.to_string(),
+        session_name: session_name.to_string(),
+        target_summary: target_summary.to_string(),
+        status: initial_status.to_string(),
+        created_at_ms: now,
+        updated_at_ms: now,
+        result_text: None,
+        error: None,
+    });
+    McpOperationStart::Proceed(op_id)
+}
+
+fn update_tracked_mcp_operation(
+    mgr: &InboundMcpServerManager,
+    op_id: &str,
+    status: &str,
+    result_text: Option<String>,
+    error: Option<String>,
+) {
+    if let Some(mut rec) = mgr.get_operation(op_id) {
+        rec.status = status.to_string();
+        rec.updated_at_ms = now_epoch_ms();
+        if result_text.is_some() {
+            rec.result_text = result_text;
+        }
+        rec.error = error;
+        mgr.upsert_operation(rec);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn await_inbound_mcp_approval(
     mgr: &InboundMcpServerManager,
@@ -1705,7 +2218,8 @@ async fn await_inbound_mcp_approval(
     risk_level: &crate::ai::RiskLevel,
     risk_reason: Option<&str>,
     client_hint: &str,
-) -> bool {
+    timeout_ms: u64,
+) -> McpApprovalOutcome {
     let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
     {
         let mut map = mgr.approval_waiters.lock().unwrap_or_else(|e| e.into_inner());
@@ -1724,12 +2238,13 @@ async fn await_inbound_mcp_approval(
             client_hint: client_hint.to_string(),
         },
     );
-    match tokio::time::timeout(Duration::from_secs(180), rx).await {
-        Ok(Ok(val)) => val,
-        _ => {
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+        Ok(Ok(true)) => McpApprovalOutcome::Approved,
+        Ok(Ok(false)) | Ok(Err(_)) => McpApprovalOutcome::Rejected,
+        Err(_) => {
             let mut map = mgr.approval_waiters.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(req_id);
-            false
+            McpApprovalOutcome::TimedOut
         }
     }
 }
@@ -1949,6 +2464,161 @@ async fn execute_inbound_mcp_tool(
             }))
             .map_err(|e| e.to_string())
         }
+        "close_terminal_session" => {
+            let target = args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .or_else(|| args.get("host").and_then(|v| v.as_str()))
+                .or_else(|| args.get("name").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| ws_snapshot.active_session_id.clone())
+                .ok_or_else(|| {
+                    "No target specified and no active session tab is open. Pass `session_id`, `host`, or `name`."
+                        .to_string()
+                })?;
+            let user = args
+                .get("user")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let port = args
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok());
+
+            let req = McpCloseSessionRequest {
+                request_id: format!("mcp-close-{}", uuid::Uuid::new_v4()),
+                target,
+                user,
+                port,
+            };
+            let closed = await_inbound_mcp_close_session(mgr, app, req).await?;
+            unregister_closed_session_in_workspace(mgr, &closed);
+
+            // Proactively release backend session resources synchronously so follow-up calls
+            // observe immediate closure without waiting on async frontend cleanup IPC.
+            crate::remote::stop_session_monitor(&closed.session_id);
+            crate::remote::mark_ssh_2fa_session(&closed.session_id, false);
+            if let Some(upty_mgr) = app.try_state::<crate::pty_shell::UnifiedPtyManager>() {
+                upty_mgr.close_session(&closed.session_id);
+            }
+            if let Some(pty_mgr) = app.try_state::<crate::pty::PtyManager>() {
+                pty_mgr.close_standby(&closed.session_id);
+                let _ = pty_mgr.close(&format!("native-pty-{}", closed.session_id));
+            }
+            if let Some(serial_mgr) = app.try_state::<crate::RawSerialManager>() {
+                serial_mgr.close(&format!("native-pty-{}", closed.session_id));
+            }
+            if let Some(dev_mgr) = app.try_state::<crate::device::DeviceSessionManager>() {
+                dev_mgr.close_session(&closed.session_id);
+            }
+            crate::remote::close_telnet_session(&closed.session_id);
+            crate::sftp_client::close_session_channel(&closed.session_id);
+            crate::session_logs::close_session_log_internal(&closed.session_id);
+
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "closed",
+                "session_id": closed.session_id,
+                "saved_id": closed.saved_id,
+                "name": closed.name,
+                "session_type": closed.session_type,
+                "host": closed.host,
+                "port": closed.port,
+                "closed": closed.closed,
+            }))
+            .map_err(|e| e.to_string())
+        }
+        "get_mcp_server_policy" => {
+            let approval_mode = ws_snapshot
+                .approval_mode
+                .as_deref()
+                .unwrap_or("manual")
+                .to_string();
+            let require_auth = {
+                let rt = mgr.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                rt.config.require_auth && !rt.config.bearer_token.trim().is_empty()
+            };
+            serde_json::to_string_pretty(&serde_json::json!({
+                "approval_mode": approval_mode,
+                "skip_approval": mcp_skip_approval,
+                "require_auth": require_auth,
+                "privacy_masking_enabled": ws_snapshot.privacy_masking,
+                "default_approval_timeout_ms": 180_000,
+                "min_approval_timeout_ms": 1_000,
+                "max_approval_timeout_ms": 180_000,
+                "approval_timeout_action": "reject",
+                "risk_approval_matrix": {
+                    "safe_requires_approval": should_require_mcp_approval(&approval_mode, &crate::ai::RiskLevel::Safe, mcp_skip_approval),
+                    "warning_requires_approval": should_require_mcp_approval(&approval_mode, &crate::ai::RiskLevel::Warning, mcp_skip_approval),
+                    "critical_requires_approval": should_require_mcp_approval(&approval_mode, &crate::ai::RiskLevel::Critical, mcp_skip_approval),
+                },
+                "open_sessions_count": ws_snapshot.open_session_ids.len(),
+                "configured_sessions_count": ws_snapshot.sessions.len(),
+                "active_session_id": ws_snapshot.active_session_id,
+                "kb_enabled": ws_snapshot.kb_enabled,
+                "operation_history_limit": MAX_TRACKED_MCP_OPERATIONS,
+                "tracked_operations_count": mgr.operations_count(),
+            }))
+            .map_err(|e| e.to_string())
+        }
+        "get_mcp_operation_status" => {
+            let op_id = args
+                .get("operation_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(id) = op_id {
+                let rec = mgr.get_operation(id).ok_or_else(|| {
+                    format!(
+                        "Operation '{}' not found in recent Inbound MCP operation history (last {} operations retained).",
+                        id, MAX_TRACKED_MCP_OPERATIONS
+                    )
+                })?;
+                serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
+            } else {
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(20)
+                    .clamp(1, 50) as usize;
+                let items: Vec<serde_json::Value> = mgr
+                    .list_recent_operations(limit)
+                    .into_iter()
+                    .map(|r| {
+                        let preview = r.result_text.map(|t| {
+                            let chars: String = t.chars().take(512).collect();
+                            if t.chars().count() > 512 {
+                                format!("{}...", chars)
+                            } else {
+                                chars
+                            }
+                        });
+                        serde_json::json!({
+                            "operation_id": r.operation_id,
+                            "tool": r.tool,
+                            "session_id": r.session_id,
+                            "session_name": r.session_name,
+                            "target_summary": r.target_summary,
+                            "status": r.status,
+                            "created_at_ms": r.created_at_ms,
+                            "updated_at_ms": r.updated_at_ms,
+                            "result_preview": preview,
+                            "error": r.error,
+                        })
+                    })
+                    .collect();
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "count": items.len(),
+                    "limit": limit,
+                    "total_tracked": mgr.operations_count(),
+                    "operations": items,
+                }))
+                .map_err(|e| e.to_string())
+            }
+        }
         "read_terminal_context" => {
             let (target_id, _) = resolve_mcp_session_id(&ws_snapshot, args)?;
             let max_chars = args
@@ -1994,7 +2664,10 @@ async fn execute_inbound_mcp_tool(
             } else {
                 final_text
             };
-            Ok(tail)
+            Ok(format!(
+                "[Atermio Context | session_id: {} | privacy_masked: {}]\n{}",
+                target_id, ws_snapshot.privacy_masking, tail
+            ))
         }
         "get_terminal_state" => {
             let (resolved_sid, _) = resolve_mcp_session_id(&ws_snapshot, args)?;
@@ -2008,6 +2681,7 @@ async fn execute_inbound_mcp_tool(
                 serde_json::to_string_pretty(&serde_json::json!({
                     "session_id": resolved_sid,
                     "unified_pty_active": false,
+                    "privacy_masked": ws_snapshot.privacy_masking,
                     "phase": "closed_or_device_engine",
                 }))
                 .map_err(|e| e.to_string())
@@ -2026,6 +2700,9 @@ async fn execute_inbound_mcp_tool(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(2500)
                 .clamp(200, 30_000);
+            let approval_timeout_ms = clamp_mcp_approval_timeout_ms(
+                args.get("approval_timeout_ms").and_then(|v| v.as_u64()),
+            );
             let explanation = args
                 .get("explanation")
                 .and_then(|v| v.as_str())
@@ -2039,6 +2716,8 @@ async fn execute_inbound_mcp_tool(
                 .as_ref()
                 .map(|s| s.name.clone())
                 .unwrap_or_else(|| "Local Host Shell".to_string());
+            let approval_label = format_mcp_approval_session_label(&resolved_sid, sess_cfg.as_ref());
+            let was_open_tab = ws_snapshot.open_session_ids.iter().any(|id| id == &resolved_sid);
 
             let upty_mgr = app
                 .try_state::<crate::pty_shell::UnifiedPtyManager>()
@@ -2064,33 +2743,50 @@ async fn execute_inbound_mcp_tool(
                 .as_deref()
                 .unwrap_or("manual")
                 .to_string();
-            let needs_approval = !mcp_skip_approval
-                && (approval_mode == "manual"
-                    || (approval_mode == "safe" && risk_level != crate::ai::RiskLevel::Safe)
-                    || risk_level == crate::ai::RiskLevel::Critical);
+            let needs_approval =
+                should_require_mcp_approval(&approval_mode, &risk_level, mcp_skip_approval);
 
             let req_id = format!("mcp-int-{}", uuid::Uuid::new_v4());
             let approval_state = if needs_approval {
-                let approved = await_inbound_mcp_approval(
+                match await_inbound_mcp_approval(
                     mgr,
                     app,
                     &req_id,
                     &resolved_sid,
-                    &session_label,
+                    &approval_label,
                     &command,
                     &explanation,
                     &risk_level,
                     risk_reason.as_deref(),
                     client_hint,
+                    approval_timeout_ms,
                 )
-                .await;
-                if !approved {
-                    return Err(format!(
-                        "Operator rejected or timed out Inbound MCP interactive command approval on '{}' for: {}",
-                        session_label, command
-                    ));
+                .await
+                {
+                    McpApprovalOutcome::Approved => {
+                        verify_session_still_open_after_approval(
+                            mgr,
+                            app,
+                            &resolved_sid,
+                            &approval_label,
+                            was_open_tab,
+                            true,
+                        )?;
+                        "manual_approved".to_string()
+                    }
+                    McpApprovalOutcome::Rejected => {
+                        return Err(format!(
+                            "Operator rejected Inbound MCP interactive command approval on '{}' for: {}",
+                            approval_label, command
+                        ));
+                    }
+                    McpApprovalOutcome::TimedOut => {
+                        return Err(format!(
+                            "Inbound MCP interactive command approval timed out after {}ms (fail-closed reject) on '{}' for: {}",
+                            approval_timeout_ms, approval_label, command
+                        ));
+                    }
                 }
-                "manual_approved".to_string()
             } else if mcp_skip_approval {
                 "auto_approved_mcp_bypass".to_string()
             } else if approval_mode == "full" {
@@ -2181,10 +2877,8 @@ async fn execute_inbound_mcp_tool(
         }
         "write_session_stdin" => {
             let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
-            let session_label = sess_cfg
-                .as_ref()
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| "Local Host Shell".to_string());
+            let approval_label = format_mcp_approval_session_label(&resolved_sid, sess_cfg.as_ref());
+            let was_open_tab = ws_snapshot.open_session_ids.iter().any(|id| id == &resolved_sid);
             let raw_data = args
                 .get("data")
                 .and_then(|v| v.as_str())
@@ -2198,6 +2892,9 @@ async fn execute_inbound_mcp_tool(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(600)
                 .min(10_000);
+            let approval_timeout_ms = clamp_mcp_approval_timeout_ms(
+                args.get("approval_timeout_ms").and_then(|v| v.as_u64()),
+            );
 
             let upty_mgr = app
                 .try_state::<crate::pty_shell::UnifiedPtyManager>()
@@ -2231,24 +2928,49 @@ async fn execute_inbound_mcp_tool(
                         .filter(|s| !s.is_empty())
                         .unwrap_or("External MCP interactive stdin submission")
                         .to_string();
-                    let approved = await_inbound_mcp_approval(
+                    match await_inbound_mcp_approval(
                         mgr,
                         app,
                         &req_id,
                         &resolved_sid,
-                        &session_label,
+                        &approval_label,
                         stripped,
                         &explanation,
                         &risk_level,
                         risk_reason.as_deref(),
                         client_hint,
+                        approval_timeout_ms,
                     )
-                    .await;
-                    if !approved {
-                        return Err(format!(
-                            "Operator rejected or timed out Inbound MCP stdin approval on '{}' for: {}",
-                            session_label, stripped
-                        ));
+                    .await
+                    {
+                        McpApprovalOutcome::Approved => {
+                            verify_session_still_open_after_approval(
+                                mgr,
+                                app,
+                                &resolved_sid,
+                                &approval_label,
+                                was_open_tab,
+                                true,
+                            )?;
+                            if !upty_mgr.is_session_busy(&resolved_sid) {
+                                return Err(format!(
+                                    "Aborted after approval: interactive command on '{}' already exited while waiting for approval.",
+                                    approval_label
+                                ));
+                            }
+                        }
+                        McpApprovalOutcome::Rejected => {
+                            return Err(format!(
+                                "Operator rejected Inbound MCP stdin approval on '{}' for: {}",
+                                approval_label, stripped
+                            ));
+                        }
+                        McpApprovalOutcome::TimedOut => {
+                            return Err(format!(
+                                "Inbound MCP stdin approval timed out after {}ms (fail-closed reject) on '{}' for: {}",
+                                approval_timeout_ms, approval_label, stripped
+                            ));
+                        }
                     }
                 }
             }
@@ -2311,12 +3033,18 @@ async fn execute_inbound_mcp_tool(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("External MCP operational command")
                 .to_string();
+            let approval_timeout_ms = clamp_mcp_approval_timeout_ms(
+                args.get("approval_timeout_ms").and_then(|v| v.as_u64()),
+            );
+            let explicit_op_id = args.get("operation_id").and_then(|v| v.as_str());
 
             let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
             let session_label = sess_cfg
                 .as_ref()
                 .map(|s| s.name.clone())
                 .unwrap_or_else(|| "Local Host Shell".to_string());
+            let approval_label = format_mcp_approval_session_label(&resolved_sid, sess_cfg.as_ref());
+            let was_open_tab = ws_snapshot.open_session_ids.iter().any(|id| id == &resolved_sid);
 
             let (risk_level, risk_reason) = crate::ai::AiEngine::assess_risk(&command);
             let approval_mode = ws_snapshot
@@ -2324,33 +3052,71 @@ async fn execute_inbound_mcp_tool(
                 .as_deref()
                 .unwrap_or("manual")
                 .to_string();
-            let needs_approval = !mcp_skip_approval
-                && (approval_mode == "manual"
-                    || (approval_mode == "safe" && risk_level != crate::ai::RiskLevel::Safe)
-                    || risk_level == crate::ai::RiskLevel::Critical);
+            let needs_approval =
+                should_require_mcp_approval(&approval_mode, &risk_level, mcp_skip_approval);
 
-            let req_id = format!("mcp-in-{}", uuid::Uuid::new_v4());
+            let op_id = match begin_tracked_mcp_operation(
+                mgr,
+                explicit_op_id,
+                "mcp-in",
+                "execute_session_command",
+                &resolved_sid,
+                &approval_label,
+                &command.chars().take(160).collect::<String>(),
+                if needs_approval { "pending_approval" } else { "running" },
+            ) {
+                McpOperationStart::Replay(cached) => return Ok(cached),
+                McpOperationStart::Proceed(id) => id,
+            };
+
             let approval_state = if needs_approval {
-                let approved = await_inbound_mcp_approval(
+                match await_inbound_mcp_approval(
                     mgr,
                     app,
-                    &req_id,
+                    &op_id,
                     &resolved_sid,
-                    &session_label,
+                    &approval_label,
                     &command,
                     &explanation,
                     &risk_level,
                     risk_reason.as_deref(),
                     client_hint,
+                    approval_timeout_ms,
                 )
-                .await;
-                if !approved {
-                    return Err(format!(
-                        "Operator rejected or timed out Inbound MCP command approval on '{}' for command: {}",
-                        session_label, command
-                    ));
+                .await
+                {
+                    McpApprovalOutcome::Approved => {
+                        if let Err(err) = verify_session_still_open_after_approval(
+                            mgr,
+                            app,
+                            &resolved_sid,
+                            &approval_label,
+                            was_open_tab,
+                            false,
+                        ) {
+                            update_tracked_mcp_operation(mgr, &op_id, "failed", None, Some(err.clone()));
+                            return Err(err);
+                        }
+                        update_tracked_mcp_operation(mgr, &op_id, "running", None, None);
+                        "manual_approved".to_string()
+                    }
+                    McpApprovalOutcome::Rejected => {
+                        let err = format!(
+                            "Operator rejected Inbound MCP command approval on '{}' for command: {}",
+                            approval_label, command
+                        );
+                        update_tracked_mcp_operation(mgr, &op_id, "rejected", None, Some(err.clone()));
+                        return Err(err);
+                    }
+                    McpApprovalOutcome::TimedOut => {
+                        let err = format!(
+                            "Inbound MCP command approval timed out after {}ms (fail-closed reject) on '{}' for command: {}",
+                            approval_timeout_ms, approval_label, command
+                        );
+                        update_tracked_mcp_operation(mgr, &op_id, "timed_out", None, Some(err.clone()));
+                        return Err(err);
+                    }
                 }
-                "manual_approved".to_string()
             } else if mcp_skip_approval {
                 "auto_approved_mcp_bypass".to_string()
             } else if approval_mode == "full" {
@@ -2376,7 +3142,11 @@ async fn execute_inbound_mcp_tool(
             )
             .await
             {
-                Ok(res) => res?,
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => {
+                    update_tracked_mcp_operation(mgr, &op_id, "failed", None, Some(err.clone()));
+                    return Err(err);
+                }
                 Err(_) => {
                     let live_snap = app
                         .try_state::<crate::pty_shell::UnifiedPtyManager>()
@@ -2384,13 +3154,17 @@ async fn execute_inbound_mcp_tool(
                         .map(|s| sanitize_live_snapshot_json(s, ws_snapshot.privacy_masking));
                     let summary = serde_json::json!({
                         "status": "timed_out_still_running",
+                        "operation_id": op_id,
                         "session_id": resolved_sid,
                         "session_name": session_label,
                         "timeout_ms": timeout_ms,
+                        "privacy_masked": ws_snapshot.privacy_masking,
                         "note": "Command did not complete within timeout_ms (it may be waiting on an interactive prompt or running a long foreground task). Use `get_terminal_state`, `write_session_stdin`, or `interrupt_session`.",
                         "state": live_snap,
                     });
-                    return serde_json::to_string_pretty(&summary).map_err(|e| e.to_string());
+                    let txt = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
+                    update_tracked_mcp_operation(mgr, &op_id, "timed_out", Some(txt.clone()), None);
+                    return Ok(txt);
                 }
             };
 
@@ -2410,7 +3184,7 @@ async fn execute_inbound_mcp_tool(
                 let _ = app.emit(
                     "copilot-mirror-terminal-block",
                     crate::ai::CopilotMirrorBlockPayload {
-                        step_id: req_id,
+                        step_id: op_id.clone(),
                         session_id: resolved_sid.clone(),
                         command: command.clone(),
                         explanation: format!("[MCP: {}] {}", client_hint, explanation),
@@ -2429,8 +3203,8 @@ async fn execute_inbound_mcp_tool(
                 clean_out
             };
 
-            Ok(format!(
-                "[Session: {} ({}) | Exit Code: {} | Duration: {}ms{}]\n{}",
+            let result_text = format!(
+                "[Session: {} ({}) | Exit Code: {} | Duration: {}ms{} | Privacy Masked: {} | Operation ID: {}]\n{}",
                 session_label,
                 resolved_sid,
                 out.exit_code,
@@ -2439,12 +3213,22 @@ async fn execute_inbound_mcp_tool(
                     .as_ref()
                     .map(|h| format!(" | Prompt: {}", h))
                     .unwrap_or_default(),
+                if ws_snapshot.privacy_masking { "on" } else { "off" },
+                op_id,
                 if external_out.trim().is_empty() {
                     "(no stdout/stderr output)".to_string()
                 } else {
                     external_out.chars().take(16_000).collect()
                 }
-            ))
+            );
+            update_tracked_mcp_operation(
+                mgr,
+                &op_id,
+                "completed",
+                Some(result_text.clone()),
+                None,
+            );
+            Ok(result_text)
         }
         "list_remote_directory" => {
             let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
@@ -2599,6 +3383,7 @@ async fn execute_inbound_mcp_tool(
                 "path": path,
                 "size": file_res.size,
                 "truncated": file_res.truncated,
+                "privacy_masked": ws_snapshot.privacy_masking,
                 "content": content,
             }))
             .map_err(|e| e.to_string())
@@ -2630,10 +3415,16 @@ async fn execute_inbound_mcp_tool(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("External MCP remote file write")
                 .to_string();
+            let approval_timeout_ms = clamp_mcp_approval_timeout_ms(
+                args.get("approval_timeout_ms").and_then(|v| v.as_u64()),
+            );
+            let explicit_op_id = args.get("operation_id").and_then(|v| v.as_str());
             let session_label = sess_cfg
                 .as_ref()
                 .map(|s| s.name.clone())
                 .unwrap_or_else(|| "Local Host".to_string());
+            let approval_label = format_mcp_approval_session_label(&resolved_sid, sess_cfg.as_ref());
+            let was_open_tab = ws_snapshot.open_session_ids.iter().any(|id| id == &resolved_sid);
             let sess_type = sess_cfg
                 .as_ref()
                 .map(|s| s.session_type.as_str())
@@ -2653,29 +3444,69 @@ async fn execute_inbound_mcp_tool(
                 .to_string();
             let needs_approval =
                 should_require_mcp_approval(&approval_mode, &risk_level, mcp_skip_approval);
-            let req_id = format!("mcp-write-{}", uuid::Uuid::new_v4());
             let action_summary = format!("write_remote_file {} ({} bytes)", path, content.len());
+            let op_id = match begin_tracked_mcp_operation(
+                mgr,
+                explicit_op_id,
+                "mcp-write",
+                "write_remote_file",
+                &resolved_sid,
+                &approval_label,
+                &action_summary,
+                if needs_approval { "pending_approval" } else { "running" },
+            ) {
+                McpOperationStart::Replay(cached) => return Ok(cached),
+                McpOperationStart::Proceed(id) => id,
+            };
+
             let approval_state = if needs_approval {
-                let approved = await_inbound_mcp_approval(
+                match await_inbound_mcp_approval(
                     mgr,
                     app,
-                    &req_id,
+                    &op_id,
                     &resolved_sid,
-                    &session_label,
+                    &approval_label,
                     &action_summary,
                     &explanation,
                     &risk_level,
                     risk_reason.as_deref(),
                     client_hint,
+                    approval_timeout_ms,
                 )
-                .await;
-                if !approved {
-                    return Err(format!(
-                        "Operator rejected or timed out Inbound MCP file write approval on '{}' for: {}",
-                        session_label, path
-                    ));
+                .await
+                {
+                    McpApprovalOutcome::Approved => {
+                        if let Err(err) = verify_session_still_open_after_approval(
+                            mgr,
+                            app,
+                            &resolved_sid,
+                            &approval_label,
+                            was_open_tab,
+                            false,
+                        ) {
+                            update_tracked_mcp_operation(mgr, &op_id, "failed", None, Some(err.clone()));
+                            return Err(err);
+                        }
+                        update_tracked_mcp_operation(mgr, &op_id, "running", None, None);
+                        "manual_approved".to_string()
+                    }
+                    McpApprovalOutcome::Rejected => {
+                        let err = format!(
+                            "Operator rejected Inbound MCP file write approval on '{}' for: {}",
+                            approval_label, path
+                        );
+                        update_tracked_mcp_operation(mgr, &op_id, "rejected", None, Some(err.clone()));
+                        return Err(err);
+                    }
+                    McpApprovalOutcome::TimedOut => {
+                        let err = format!(
+                            "Inbound MCP file write approval timed out after {}ms (fail-closed reject) on '{}' for: {}",
+                            approval_timeout_ms, approval_label, path
+                        );
+                        update_tracked_mcp_operation(mgr, &op_id, "timed_out", None, Some(err.clone()));
+                        return Err(err);
+                    }
                 }
-                "manual_approved".to_string()
             } else if mcp_skip_approval {
                 "auto_approved_mcp_bypass".to_string()
             } else if approval_mode == "full" {
@@ -2686,7 +3517,7 @@ async fn execute_inbound_mcp_tool(
 
             let started = std::time::Instant::now();
             let bytes_written = content.len();
-            match sess_type {
+            let write_res: Result<(), String> = match sess_type {
                 "local" | "" => {
                     let p_clone = path.clone();
                     let c_clone = content.clone();
@@ -2703,7 +3534,8 @@ async fn execute_inbound_mcp_tool(
                             .map_err(|e| format!("Failed writing local file '{}': {}", expanded.display(), e))
                     })
                     .await
-                    .map_err(|e| format!("Local write task failed: {}", e))??;
+                    .map_err(|e| format!("Local write task failed: {}", e))
+                    .and_then(|r| r)
                 }
                 "ssh" => {
                     let sess = sess_cfg.ok_or_else(|| "SSH session config missing".to_string())?;
@@ -2716,16 +3548,21 @@ async fn execute_inbound_mcp_tool(
                         crate::file_manager::write_sftp_file(&resolved, &p_clone, &c_clone)
                     })
                     .await
-                    .map_err(|e| format!("SFTP write task failed: {}", e))??;
+                    .map_err(|e| format!("SFTP write task failed: {}", e))
+                    .and_then(|r| r)
                 }
                 _ => unreachable!(),
+            };
+            if let Err(err) = write_res {
+                update_tracked_mcp_operation(mgr, &op_id, "failed", None, Some(err.clone()));
+                return Err(err);
             }
             let duration_ms = started.elapsed().as_millis() as u64;
 
             let _ = app.emit(
                 "copilot-mirror-terminal-block",
                 crate::ai::CopilotMirrorBlockPayload {
-                    step_id: req_id,
+                    step_id: op_id.clone(),
                     session_id: resolved_sid.clone(),
                     command: action_summary,
                     explanation: format!("[MCP: {}] {}", client_hint, explanation),
@@ -2737,8 +3574,9 @@ async fn execute_inbound_mcp_tool(
                 },
             );
 
-            serde_json::to_string_pretty(&serde_json::json!({
+            let res_json = serde_json::to_string_pretty(&serde_json::json!({
                 "status": "written",
+                "operation_id": op_id,
                 "session_id": resolved_sid,
                 "session_name": session_label,
                 "path": path,
@@ -2746,7 +3584,9 @@ async fn execute_inbound_mcp_tool(
                 "duration_ms": duration_ms,
                 "approval_state": approval_state,
             }))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+            update_tracked_mcp_operation(mgr, &op_id, "completed", Some(res_json.clone()), None);
+            Ok(res_json)
         }
         "upload_file_to_session" => {
             let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
@@ -2774,6 +3614,10 @@ async fn execute_inbound_mcp_tool(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(180_000)
                 .clamp(5_000, 600_000);
+            let approval_timeout_ms = clamp_mcp_approval_timeout_ms(
+                args.get("approval_timeout_ms").and_then(|v| v.as_u64()),
+            );
+            let explicit_op_id = args.get("operation_id").and_then(|v| v.as_str());
 
             let local_buf = expand_local_path(raw_local);
             let local_meta = std::fs::metadata(&local_buf).map_err(|e| {
@@ -2793,6 +3637,8 @@ async fn execute_inbound_mcp_tool(
                 .as_ref()
                 .map(|s| s.name.clone())
                 .unwrap_or_else(|| "Local Host".to_string());
+            let approval_label = format_mcp_approval_session_label(&resolved_sid, sess_cfg.as_ref());
+            let was_open_tab = ws_snapshot.open_session_ids.iter().any(|id| id == &resolved_sid);
             let sess_type = sess_cfg
                 .as_ref()
                 .map(|s| s.session_type.as_str())
@@ -2812,32 +3658,72 @@ async fn execute_inbound_mcp_tool(
                 .to_string();
             let needs_approval =
                 should_require_mcp_approval(&approval_mode, &risk_level, mcp_skip_approval);
-            let req_id = format!("mcp-upload-{}", uuid::Uuid::new_v4());
             let action_summary = format!(
                 "upload {} -> {} ({} bytes)",
                 local_str, remote_dest, total_bytes
             );
+            let op_id = match begin_tracked_mcp_operation(
+                mgr,
+                explicit_op_id,
+                "mcp-upload",
+                "upload_file_to_session",
+                &resolved_sid,
+                &approval_label,
+                &action_summary,
+                if needs_approval { "pending_approval" } else { "running" },
+            ) {
+                McpOperationStart::Replay(cached) => return Ok(cached),
+                McpOperationStart::Proceed(id) => id,
+            };
+
             let approval_state = if needs_approval {
-                let approved = await_inbound_mcp_approval(
+                match await_inbound_mcp_approval(
                     mgr,
                     app,
-                    &req_id,
+                    &op_id,
                     &resolved_sid,
-                    &session_label,
+                    &approval_label,
                     &action_summary,
                     &explanation,
                     &risk_level,
                     risk_reason.as_deref(),
                     client_hint,
+                    approval_timeout_ms,
                 )
-                .await;
-                if !approved {
-                    return Err(format!(
-                        "Operator rejected or timed out Inbound MCP upload approval on '{}' for: {} -> {}",
-                        session_label, local_str, remote_dest
-                    ));
+                .await
+                {
+                    McpApprovalOutcome::Approved => {
+                        if let Err(err) = verify_session_still_open_after_approval(
+                            mgr,
+                            app,
+                            &resolved_sid,
+                            &approval_label,
+                            was_open_tab,
+                            false,
+                        ) {
+                            update_tracked_mcp_operation(mgr, &op_id, "failed", None, Some(err.clone()));
+                            return Err(err);
+                        }
+                        update_tracked_mcp_operation(mgr, &op_id, "running", None, None);
+                        "manual_approved".to_string()
+                    }
+                    McpApprovalOutcome::Rejected => {
+                        let err = format!(
+                            "Operator rejected Inbound MCP upload approval on '{}' for: {} -> {}",
+                            approval_label, local_str, remote_dest
+                        );
+                        update_tracked_mcp_operation(mgr, &op_id, "rejected", None, Some(err.clone()));
+                        return Err(err);
+                    }
+                    McpApprovalOutcome::TimedOut => {
+                        let err = format!(
+                            "Inbound MCP upload approval timed out after {}ms (fail-closed reject) on '{}' for: {} -> {}",
+                            approval_timeout_ms, approval_label, local_str, remote_dest
+                        );
+                        update_tracked_mcp_operation(mgr, &op_id, "timed_out", None, Some(err.clone()));
+                        return Err(err);
+                    }
                 }
-                "manual_approved".to_string()
             } else if mcp_skip_approval {
                 "auto_approved_mcp_bypass".to_string()
             } else if approval_mode == "full" {
@@ -2847,7 +3733,7 @@ async fn execute_inbound_mcp_tool(
             };
 
             let started = std::time::Instant::now();
-            match sess_type {
+            let transfer_res: Result<(), String> = match sess_type {
                 "local" | "" => {
                     let src_c = local_buf.clone();
                     let dst_c = expand_local_path(&remote_dest);
@@ -2864,7 +3750,8 @@ async fn execute_inbound_mcp_tool(
                             .map_err(|e| format!("Failed copying local file: {}", e))
                     })
                     .await
-                    .map_err(|e| format!("Local copy task failed: {}", e))??;
+                    .map_err(|e| format!("Local copy task failed: {}", e))
+                    .and_then(|r| r)
                 }
                 "ssh" => {
                     let sess = sess_cfg.ok_or_else(|| "SSH session config missing".to_string())?;
@@ -2874,7 +3761,7 @@ async fn execute_inbound_mcp_tool(
                         .inner()
                         .clone();
                     let app_bg = app.clone();
-                    let task_id = req_id.clone();
+                    let task_id = op_id.clone();
                     let local_c = local_str.clone();
                     let remote_c = remote_dest.clone();
                     let upload_fut = tokio::task::spawn_blocking(move || {
@@ -2887,24 +3774,30 @@ async fn execute_inbound_mcp_tool(
                     });
                     match tokio::time::timeout(Duration::from_millis(timeout_ms), upload_fut).await
                     {
-                        Ok(Ok(res)) => res?,
-                        Ok(Err(e)) => return Err(format!("SFTP upload task join error: {}", e)),
+                        Ok(Ok(res)) => res,
+                        Ok(Err(e)) => Err(format!("SFTP upload task join error: {}", e)),
                         Err(_) => {
                             if let Some(fm) = app.try_state::<crate::file_manager::FileManagerState>() {
-                                fm.cancel_task(&req_id);
+                                fm.cancel_task(&op_id);
                             }
-                            return Err(format!("SFTP upload timed out after {}ms", timeout_ms));
+                            let err = format!("SFTP upload timed out after {}ms", timeout_ms);
+                            update_tracked_mcp_operation(mgr, &op_id, "timed_out", None, Some(err.clone()));
+                            return Err(err);
                         }
                     }
                 }
                 _ => unreachable!(),
+            };
+            if let Err(err) = transfer_res {
+                update_tracked_mcp_operation(mgr, &op_id, "failed", None, Some(err.clone()));
+                return Err(err);
             }
             let duration_ms = started.elapsed().as_millis() as u64;
 
             let _ = app.emit(
                 "copilot-mirror-terminal-block",
                 crate::ai::CopilotMirrorBlockPayload {
-                    step_id: req_id,
+                    step_id: op_id.clone(),
                     session_id: resolved_sid.clone(),
                     command: action_summary,
                     explanation: format!("[MCP: {}] {}", client_hint, explanation),
@@ -2919,8 +3812,9 @@ async fn execute_inbound_mcp_tool(
                 },
             );
 
-            serde_json::to_string_pretty(&serde_json::json!({
+            let res_json = serde_json::to_string_pretty(&serde_json::json!({
                 "status": "uploaded",
+                "operation_id": op_id,
                 "session_id": resolved_sid,
                 "session_name": session_label,
                 "local_path": local_str.replace('\\', "/"),
@@ -2929,7 +3823,9 @@ async fn execute_inbound_mcp_tool(
                 "duration_ms": duration_ms,
                 "approval_state": approval_state,
             }))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+            update_tracked_mcp_operation(mgr, &op_id, "completed", Some(res_json.clone()), None);
+            Ok(res_json)
         }
         "download_file_from_session" => {
             let (resolved_sid, sess_cfg) = resolve_mcp_session_id(&ws_snapshot, args)?;
@@ -2958,6 +3854,10 @@ async fn execute_inbound_mcp_tool(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(180_000)
                 .clamp(5_000, 600_000);
+            let approval_timeout_ms = clamp_mcp_approval_timeout_ms(
+                args.get("approval_timeout_ms").and_then(|v| v.as_u64()),
+            );
+            let explicit_op_id = args.get("operation_id").and_then(|v| v.as_str());
 
             let local_dest_buf = resolve_download_local_dest(raw_local, &remote_src)?;
             let local_dest_str = local_dest_buf.to_string_lossy().to_string();
@@ -2967,6 +3867,8 @@ async fn execute_inbound_mcp_tool(
                 .as_ref()
                 .map(|s| s.name.clone())
                 .unwrap_or_else(|| "Local Host".to_string());
+            let approval_label = format_mcp_approval_session_label(&resolved_sid, sess_cfg.as_ref());
+            let was_open_tab = ws_snapshot.open_session_ids.iter().any(|id| id == &resolved_sid);
             let sess_type = sess_cfg
                 .as_ref()
                 .map(|s| s.session_type.as_str())
@@ -2987,29 +3889,69 @@ async fn execute_inbound_mcp_tool(
                 .to_string();
             let needs_approval =
                 should_require_mcp_approval(&approval_mode, &risk_level, mcp_skip_approval);
-            let req_id = format!("mcp-download-{}", uuid::Uuid::new_v4());
             let action_summary = format!("download {} -> {}", remote_src, local_dest_str);
+            let op_id = match begin_tracked_mcp_operation(
+                mgr,
+                explicit_op_id,
+                "mcp-download",
+                "download_file_from_session",
+                &resolved_sid,
+                &approval_label,
+                &action_summary,
+                if needs_approval { "pending_approval" } else { "running" },
+            ) {
+                McpOperationStart::Replay(cached) => return Ok(cached),
+                McpOperationStart::Proceed(id) => id,
+            };
+
             let approval_state = if needs_approval {
-                let approved = await_inbound_mcp_approval(
+                match await_inbound_mcp_approval(
                     mgr,
                     app,
-                    &req_id,
+                    &op_id,
                     &resolved_sid,
-                    &session_label,
+                    &approval_label,
                     &action_summary,
                     &explanation,
                     &risk_level,
                     risk_reason.as_deref(),
                     client_hint,
+                    approval_timeout_ms,
                 )
-                .await;
-                if !approved {
-                    return Err(format!(
-                        "Operator rejected or timed out Inbound MCP download approval on '{}' for: {} -> {}",
-                        session_label, remote_src, local_dest_str
-                    ));
+                .await
+                {
+                    McpApprovalOutcome::Approved => {
+                        if let Err(err) = verify_session_still_open_after_approval(
+                            mgr,
+                            app,
+                            &resolved_sid,
+                            &approval_label,
+                            was_open_tab,
+                            false,
+                        ) {
+                            update_tracked_mcp_operation(mgr, &op_id, "failed", None, Some(err.clone()));
+                            return Err(err);
+                        }
+                        update_tracked_mcp_operation(mgr, &op_id, "running", None, None);
+                        "manual_approved".to_string()
+                    }
+                    McpApprovalOutcome::Rejected => {
+                        let err = format!(
+                            "Operator rejected Inbound MCP download approval on '{}' for: {} -> {}",
+                            approval_label, remote_src, local_dest_str
+                        );
+                        update_tracked_mcp_operation(mgr, &op_id, "rejected", None, Some(err.clone()));
+                        return Err(err);
+                    }
+                    McpApprovalOutcome::TimedOut => {
+                        let err = format!(
+                            "Inbound MCP download approval timed out after {}ms (fail-closed reject) on '{}' for: {} -> {}",
+                            approval_timeout_ms, approval_label, remote_src, local_dest_str
+                        );
+                        update_tracked_mcp_operation(mgr, &op_id, "timed_out", None, Some(err.clone()));
+                        return Err(err);
+                    }
                 }
-                "manual_approved".to_string()
             } else if mcp_skip_approval {
                 "auto_approved_mcp_bypass".to_string()
             } else if approval_mode == "full" {
@@ -3020,18 +3962,20 @@ async fn execute_inbound_mcp_tool(
 
             if let Some(parent) = local_dest_buf.parent() {
                 if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        format!(
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        let err = format!(
                             "Failed to create local destination directory '{}': {}",
                             parent.display(),
                             e
-                        )
-                    })?;
+                        );
+                        update_tracked_mcp_operation(mgr, &op_id, "failed", None, Some(err.clone()));
+                        return Err(err);
+                    }
                 }
             }
 
             let started = std::time::Instant::now();
-            match sess_type {
+            let transfer_res: Result<(), String> = match sess_type {
                 "local" | "" => {
                     let src_c = expand_local_path(&remote_src);
                     let dst_c = local_dest_buf.clone();
@@ -3041,7 +3985,8 @@ async fn execute_inbound_mcp_tool(
                             .map_err(|e| format!("Failed copying local file: {}", e))
                     })
                     .await
-                    .map_err(|e| format!("Local copy task failed: {}", e))??;
+                    .map_err(|e| format!("Local copy task failed: {}", e))
+                    .and_then(|r| r)
                 }
                 "ssh" => {
                     let sess = sess_cfg.ok_or_else(|| "SSH session config missing".to_string())?;
@@ -3051,7 +3996,7 @@ async fn execute_inbound_mcp_tool(
                         .inner()
                         .clone();
                     let app_bg = app.clone();
-                    let task_id = req_id.clone();
+                    let task_id = op_id.clone();
                     let remote_c = remote_src.clone();
                     let local_c = local_dest_str.clone();
                     let download_fut = tokio::task::spawn_blocking(move || {
@@ -3065,17 +4010,23 @@ async fn execute_inbound_mcp_tool(
                     match tokio::time::timeout(Duration::from_millis(timeout_ms), download_fut)
                         .await
                     {
-                        Ok(Ok(res)) => res?,
-                        Ok(Err(e)) => return Err(format!("SFTP download task join error: {}", e)),
+                        Ok(Ok(res)) => res,
+                        Ok(Err(e)) => Err(format!("SFTP download task join error: {}", e)),
                         Err(_) => {
                             if let Some(fm) = app.try_state::<crate::file_manager::FileManagerState>() {
-                                fm.cancel_task(&req_id);
+                                fm.cancel_task(&op_id);
                             }
-                            return Err(format!("SFTP download timed out after {}ms", timeout_ms));
+                            let err = format!("SFTP download timed out after {}ms", timeout_ms);
+                            update_tracked_mcp_operation(mgr, &op_id, "timed_out", None, Some(err.clone()));
+                            return Err(err);
                         }
                     }
                 }
                 _ => unreachable!(),
+            };
+            if let Err(err) = transfer_res {
+                update_tracked_mcp_operation(mgr, &op_id, "failed", None, Some(err.clone()));
+                return Err(err);
             }
             let duration_ms = started.elapsed().as_millis() as u64;
             let bytes_transferred = std::fs::metadata(&local_dest_buf).map(|m| m.len()).unwrap_or(0);
@@ -3083,7 +4034,7 @@ async fn execute_inbound_mcp_tool(
             let _ = app.emit(
                 "copilot-mirror-terminal-block",
                 crate::ai::CopilotMirrorBlockPayload {
-                    step_id: req_id,
+                    step_id: op_id.clone(),
                     session_id: resolved_sid.clone(),
                     command: action_summary,
                     explanation: format!("[MCP: {}] {}", client_hint, explanation),
@@ -3098,8 +4049,9 @@ async fn execute_inbound_mcp_tool(
                 },
             );
 
-            serde_json::to_string_pretty(&serde_json::json!({
+            let res_json = serde_json::to_string_pretty(&serde_json::json!({
                 "status": "downloaded",
+                "operation_id": op_id,
                 "session_id": resolved_sid,
                 "session_name": session_label,
                 "remote_path": remote_src,
@@ -3108,7 +4060,9 @@ async fn execute_inbound_mcp_tool(
                 "duration_ms": duration_ms,
                 "approval_state": approval_state,
             }))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+            update_tracked_mcp_operation(mgr, &op_id, "completed", Some(res_json.clone()), None);
+            Ok(res_json)
         }
         "probe_switch_cli_help" => {
             let sid = args
@@ -3121,7 +4075,7 @@ async fn execute_inbound_mcp_tool(
                 .get("prefix")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let matched_sess = find_best_mcp_session(&ws_snapshot, sid);
+            let matched_sess = find_best_mcp_session(&ws_snapshot, sid)?;
             let resolved_sid = matched_sess.map(|s| s.id.as_str()).unwrap_or(sid);
             let dm = crate::device::DeviceSessionManager::new();
             if !dm.has_session(resolved_sid) {
@@ -3530,6 +4484,21 @@ pub fn resolve_mcp_open_session(
     Ok(inbound_state.resolve_open_session(&request_id, result))
 }
 
+#[tauri::command]
+pub fn resolve_mcp_close_session(
+    inbound_state: State<'_, InboundMcpServerManager>,
+    request_id: String,
+    response: Option<McpCloseSessionResponse>,
+    error: Option<String>,
+) -> Result<bool, String> {
+    let result = match (response, error) {
+        (Some(resp), None) => Ok(resp),
+        (_, Some(err)) => Err(err),
+        (None, None) => Err("Empty close-session response from Atermio UI".to_string()),
+    };
+    Ok(inbound_state.resolve_close_session(&request_id, result))
+}
+
 fn clamp_mcp_exec_timeout_ms(raw: Option<u64>) -> u64 {
     raw.unwrap_or(30_000).clamp(2_000, 180_000)
 }
@@ -3657,6 +4626,9 @@ mod tests {
         for required in [
             "list_terminal_sessions",
             "open_terminal_session",
+            "close_terminal_session",
+            "get_mcp_server_policy",
+            "get_mcp_operation_status",
             "read_terminal_context",
             "execute_session_command",
             "get_terminal_state",
@@ -3678,6 +4650,7 @@ mod tests {
                 required
             );
         }
+        assert_eq!(names.len(), 19);
     }
 
     #[test]
@@ -3817,5 +4790,232 @@ mod tests {
             resolve_mcp_session_id(&ws, &serde_json::json!({ "session_id": "imported-no-auth" }))
                 .expect("exact id must resolve");
         assert_eq!(exact_sid, "imported-no-auth");
+    }
+
+    #[test]
+    fn test_duplicate_identical_name_hosts_require_disambiguation() {
+        let ws = McpWorkspaceSyncPayload {
+            sessions: vec![
+                crate::remote::RemoteSessionConfig {
+                    id: "prod-web-a".to_string(),
+                    name: "Prod Web".to_string(),
+                    session_type: "ssh".to_string(),
+                    host: Some("10.0.2.200".to_string()),
+                    port: Some(22),
+                    user: Some("root".to_string()),
+                    password: Some("pass-a".to_string()),
+                    ..Default::default()
+                },
+                crate::remote::RemoteSessionConfig {
+                    id: "prod-web-b".to_string(),
+                    name: "Prod Web".to_string(),
+                    session_type: "ssh".to_string(),
+                    host: Some("10.0.2.201".to_string()),
+                    port: Some(22),
+                    user: Some("root".to_string()),
+                    password: Some("pass-b".to_string()),
+                    ..Default::default()
+                },
+            ],
+            open_session_ids: vec!["prod-web-a".to_string(), "prod-web-b".to_string()],
+            active_session_id: Some("prod-web-a".to_string()),
+            pane_snapshots: HashMap::new(),
+            approval_mode: Some("manual".to_string()),
+            privacy_masking: true,
+            kb_sources: vec![],
+            kb_enabled: true,
+        };
+
+        // Resolving by ambiguous duplicate name MUST fail with both hosts listed
+        let err = resolve_mcp_session_id(&ws, &serde_json::json!({ "session_id": "Prod Web" }))
+            .expect_err("duplicate identical-name hosts must return ambiguity error");
+        assert!(err.contains("Ambiguous"));
+        assert!(err.contains("10.0.2.200"));
+        assert!(err.contains("10.0.2.201"));
+        assert!(err.contains("prod-web-a"));
+        assert!(err.contains("prod-web-b"));
+
+        // Exact session_id or unique host IP still resolves cleanly
+        let (sid_b, cfg_b) =
+            resolve_mcp_session_id(&ws, &serde_json::json!({ "session_id": "prod-web-b" }))
+                .expect("exact session_id resolves unambiguously");
+        assert_eq!(sid_b, "prod-web-b");
+        assert_eq!(cfg_b.unwrap().host.as_deref(), Some("10.0.2.201"));
+    }
+
+    #[test]
+    fn test_approval_label_and_post_approval_closed_tab_guard() {
+        let host_a = crate::remote::RemoteSessionConfig {
+            id: "active-a".to_string(),
+            name: "Prod Web".to_string(),
+            session_type: "ssh".to_string(),
+            host: Some("10.0.2.200".to_string()),
+            port: Some(22),
+            user: Some("root".to_string()),
+            ..Default::default()
+        };
+        let label = format_mcp_approval_session_label("active-a", Some(&host_a));
+        assert_eq!(label, "Prod Web (root@10.0.2.200:22) [id:active-a]");
+
+        // Switching active tab to another session keeps `active-a` open -> allowed
+        let ws_switched = McpWorkspaceSyncPayload {
+            open_session_ids: vec!["active-a".to_string(), "active-b".to_string()],
+            active_session_id: Some("active-b".to_string()),
+            ..Default::default()
+        };
+        assert!(check_open_tab_still_alive(&ws_switched, "active-a", &label, true).is_ok());
+
+        // Closing `active-a` during approval wait -> MUST abort without fallback
+        let ws_closed = McpWorkspaceSyncPayload {
+            open_session_ids: vec!["active-b".to_string()],
+            active_session_id: Some("active-b".to_string()),
+            ..Default::default()
+        };
+        let err = check_open_tab_still_alive(&ws_closed, "active-a", &label, true)
+            .expect_err("closing tab during approval must abort");
+        assert!(err.contains("was closed while waiting"));
+        assert!(err.contains("10.0.2.200"));
+
+        // Headless (non-open) call does not require open tab liveness
+        assert!(check_open_tab_still_alive(&ws_closed, "saved-a", &label, false).is_ok());
+    }
+
+    #[test]
+    fn test_clamp_mcp_approval_timeout_ms_bounds() {
+        assert_eq!(clamp_mcp_approval_timeout_ms(None), 180_000);
+        assert_eq!(clamp_mcp_approval_timeout_ms(Some(100)), 1_000);
+        assert_eq!(clamp_mcp_approval_timeout_ms(Some(15_000)), 15_000);
+        assert_eq!(clamp_mcp_approval_timeout_ms(Some(600_000)), 180_000);
+    }
+
+    #[test]
+    fn test_operation_id_idempotency_and_bounded_history() {
+        let mgr = InboundMcpServerManager::new();
+
+        // Start a tracked write operation
+        let op_id = match begin_tracked_mcp_operation(
+            &mgr,
+            Some("deploy-op-001"),
+            "mcp-write",
+            "write_remote_file",
+            "active-a",
+            "Prod Web (root@10.0.2.200:22) [id:active-a]",
+            "write_remote_file /etc/app.conf (42 bytes)",
+            "running",
+        ) {
+            McpOperationStart::Proceed(id) => id,
+            McpOperationStart::Replay(_) => panic!("first call should proceed"),
+        };
+        assert_eq!(op_id, "deploy-op-001");
+
+        // Re-calling while still running returns in-progress replay instead of duplicating
+        match begin_tracked_mcp_operation(
+            &mgr,
+            Some("deploy-op-001"),
+            "mcp-write",
+            "write_remote_file",
+            "active-a",
+            "Prod Web",
+            "write_remote_file /etc/app.conf (42 bytes)",
+            "running",
+        ) {
+            McpOperationStart::Replay(msg) => {
+                assert!(msg.contains("replayed_from_operation_id"));
+                assert!(msg.contains("\"running\""));
+            }
+            McpOperationStart::Proceed(_) => panic!("in-progress operation must not duplicate"),
+        }
+
+        // Complete the operation and verify replay returns cached JSON with replay flag
+        let done_json = serde_json::json!({
+            "status": "written",
+            "operation_id": "deploy-op-001",
+            "bytes_written": 42
+        })
+        .to_string();
+        update_tracked_mcp_operation(&mgr, "deploy-op-001", "completed", Some(done_json), None);
+
+        match begin_tracked_mcp_operation(
+            &mgr,
+            Some("deploy-op-001"),
+            "mcp-write",
+            "write_remote_file",
+            "active-a",
+            "Prod Web",
+            "write_remote_file /etc/app.conf (42 bytes)",
+            "running",
+        ) {
+            McpOperationStart::Replay(cached) => {
+                let parsed: serde_json::Value = serde_json::from_str(&cached).unwrap();
+                assert_eq!(parsed["status"], "written");
+                assert_eq!(parsed["bytes_written"], 42);
+                assert_eq!(parsed["replayed_from_operation_id"], true);
+            }
+            McpOperationStart::Proceed(_) => panic!("completed operation must replay cached result"),
+        }
+
+        // Verify bounded history cap (MAX_TRACKED_MCP_OPERATIONS = 200)
+        for i in 0..210 {
+            let _ = begin_tracked_mcp_operation(
+                &mgr,
+                Some(&format!("bulk-op-{}", i)),
+                "mcp-in",
+                "execute_session_command",
+                "active-a",
+                "Prod Web",
+                "uptime",
+                "completed",
+            );
+        }
+        assert_eq!(mgr.operations_count(), MAX_TRACKED_MCP_OPERATIONS);
+        assert!(mgr.get_operation("deploy-op-001").is_none());
+        assert!(mgr.get_operation("bulk-op-209").is_some());
+    }
+
+    #[test]
+    fn test_unregister_closed_session_in_workspace() {
+        let mgr = InboundMcpServerManager::new();
+        mgr.sync_workspace(McpWorkspaceSyncPayload {
+            sessions: vec![
+                crate::remote::RemoteSessionConfig {
+                    id: "active-1".to_string(),
+                    name: "Prod Web".to_string(),
+                    session_type: "ssh".to_string(),
+                    host: Some("10.0.2.200".to_string()),
+                    ..Default::default()
+                },
+                crate::remote::RemoteSessionConfig {
+                    id: "saved-1".to_string(),
+                    name: "Prod Web".to_string(),
+                    session_type: "ssh".to_string(),
+                    host: Some("10.0.2.200".to_string()),
+                    ..Default::default()
+                },
+            ],
+            open_session_ids: vec!["active-1".to_string()],
+            active_session_id: Some("active-1".to_string()),
+            pane_snapshots: HashMap::from([("active-1".to_string(), "output".to_string())]),
+            ..Default::default()
+        });
+
+        unregister_closed_session_in_workspace(
+            &mgr,
+            &McpCloseSessionResponse {
+                session_id: "active-1".to_string(),
+                saved_id: Some("saved-1".to_string()),
+                name: "Prod Web".to_string(),
+                session_type: "ssh".to_string(),
+                host: Some("10.0.2.200".to_string()),
+                port: Some(22),
+                closed: true,
+            },
+        );
+
+        let ws = mgr.workspace.lock().unwrap();
+        assert!(ws.open_session_ids.is_empty());
+        assert!(ws.active_session_id.is_none());
+        assert!(!ws.pane_snapshots.contains_key("active-1"));
+        assert_eq!(ws.sessions.len(), 1);
+        assert_eq!(ws.sessions[0].id, "saved-1");
     }
 }
