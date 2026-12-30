@@ -280,8 +280,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm animate-in fade-in duration-150">
-      <div className="w-[580px] max-w-[92vw] bg-[#0c1220] border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-in fade-in duration-150">
+      <div className="w-[580px] max-w-[92vw] max-h-[88vh] bg-[#0c1220] border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
         {/* Title Header */}
         <div className="h-14 px-6 border-b border-slate-800/80 flex items-center justify-between bg-[#080d18] select-none flex-shrink-0">
           <div className="flex items-center gap-2.5">
@@ -319,7 +319,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         </div>
 
         {/* Content Area */}
-        <div className="p-6 space-y-4 text-xs">
+        <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-6 space-y-4 text-xs">
           {/* Version Comparison Card */}
           <div className="grid grid-cols-2 gap-3">
             <div className="p-3 rounded-xl bg-[#090e1a] border border-slate-800/80">

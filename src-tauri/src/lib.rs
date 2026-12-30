@@ -71,6 +71,304 @@ pub(crate) fn write_debug_log(msg: String) {
     }
 }
 
+/// Resolves the persistent crash log path under the OS app data directory (`com.atermio.app/logs/crash.log`).
+/// Falls back to the system temp directory if no user data directory can be resolved.
+fn resolve_crash_log_path() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("com.atermio.app"));
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("Library").join("Application Support").join("com.atermio.app"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .map(|p| p.join(".local").join("share"))
+        })
+        .map(|p| p.join("com.atermio.app"));
+
+    if let Some(dir) = base {
+        let log_dir = dir.join("logs");
+        if std::fs::create_dir_all(&log_dir).is_ok() {
+            return log_dir.join("crash.log");
+        }
+    }
+    std::env::temp_dir().join("atermio_crash.log")
+}
+
+/// Installs a global panic hook that appends structured crash diagnostics (timestamp, version,
+/// OS/arch, thread, location, message, and forced backtrace) to `crash.log` in both debug and
+/// release builds while chaining the previous panic hook.
+pub fn install_panic_hook() {
+    static HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+    HOOK_ONCE.call_once(|| {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            use std::io::Write;
+            let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f %z");
+            let current_thread = std::thread::current();
+            let thread_name = current_thread.name().unwrap_or("<unnamed>");
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<non-string panic payload>".to_string()
+            };
+            let bt = std::backtrace::Backtrace::force_capture();
+            let entry = format!(
+                "========================================\n\
+                 [PANIC] {timestamp}\n\
+                 Version: {}\n\
+                 Platform: {} ({})\n\
+                 Thread: {} ({:?})\n\
+                 Location: {location}\n\
+                 Message: {payload}\n\
+                 Backtrace:\n{bt}\n",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                thread_name,
+                current_thread.id(),
+            );
+
+            let path = resolve_crash_log_path();
+            const MAX_CRASH_LOG_BYTES: u64 = 2 * 1024 * 1024;
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len() > MAX_CRASH_LOG_BYTES {
+                    let backup = path.with_extension("log.1");
+                    let _ = std::fs::rename(&path, &backup);
+                }
+            }
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let _ = file.write_all(entry.as_bytes());
+                let _ = file.flush();
+            }
+
+            prev_hook(info);
+        }));
+    });
+}
+
+#[cfg(windows)]
+mod win_seh_logger {
+    use core::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const OPEN_ALWAYS: u32 = 4;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const FILE_END: u32 = 2;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    #[repr(C)]
+    struct ExceptionRecord {
+        exception_code: u32,
+        exception_flags: u32,
+        exception_record: *mut ExceptionRecord,
+        exception_address: *mut c_void,
+        number_parameters: u32,
+        exception_information: [usize; 15],
+    }
+
+    #[repr(C)]
+    struct ExceptionPointers {
+        exception_record: *mut ExceptionRecord,
+        context_record: *mut c_void,
+    }
+
+    type UnhandledExceptionFilter =
+        unsafe extern "system" fn(exception_info: *mut ExceptionPointers) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetUnhandledExceptionFilter(
+            lp_top_level_exception_filter: Option<UnhandledExceptionFilter>,
+        ) -> Option<UnhandledExceptionFilter>;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn SetFilePointerEx(
+            h_file: *mut c_void,
+            li_distance_to_move: i64,
+            lp_new_file_pointer: *mut i64,
+            dw_move_method: u32,
+        ) -> i32;
+        fn WriteFile(
+            h_file: *mut c_void,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    static IN_FILTER: AtomicBool = AtomicBool::new(false);
+    // Pre-encoded UTF-16 null-terminated crash log path populated once at startup (no heap alloc in handler).
+    static mut LOG_PATH_UTF16: [u16; 520] = [0; 520];
+    static mut LOG_PATH_LEN: usize = 0;
+
+    fn write_hex_usize(buf: &mut [u8], pos: &mut usize, val: usize) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let prefix = b"0x";
+        for &b in prefix {
+            if *pos < buf.len() {
+                buf[*pos] = b;
+                *pos += 1;
+            }
+        }
+        let width = core::mem::size_of::<usize>() * 2;
+        for i in (0..width).rev() {
+            let nibble = (val >> (i * 4)) & 0xF;
+            if *pos < buf.len() {
+                buf[*pos] = HEX[nibble];
+                *pos += 1;
+            }
+        }
+    }
+
+    fn write_hex_u32(buf: &mut [u8], pos: &mut usize, val: u32) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for &b in b"0x" {
+            if *pos < buf.len() {
+                buf[*pos] = b;
+                *pos += 1;
+            }
+        }
+        for i in (0..8).rev() {
+            let nibble = ((val >> (i * 4)) & 0xF) as usize;
+            if *pos < buf.len() {
+                buf[*pos] = HEX[nibble];
+                *pos += 1;
+            }
+        }
+    }
+
+    fn write_bytes(buf: &mut [u8], pos: &mut usize, src: &[u8]) {
+        for &b in src {
+            if *pos < buf.len() {
+                buf[*pos] = b;
+                *pos += 1;
+            }
+        }
+    }
+
+    unsafe extern "system" fn seh_exception_filter(info: *mut ExceptionPointers) -> i32 {
+        if IN_FILTER.swap(true, Ordering::SeqCst) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if info.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let rec = unsafe { (*info).exception_record };
+        if rec.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let rec_ref = unsafe { &*rec };
+        let base = unsafe { GetModuleHandleW(core::ptr::null()) } as usize;
+        let addr = rec_ref.exception_address as usize;
+        let offset = addr.saturating_sub(base);
+
+        // Stack-only formatting to avoid touching the heap during memory corruption crashes.
+        let mut buf = [0u8; 768];
+        let mut pos = 0usize;
+        write_bytes(&mut buf, &mut pos, b"========================================\n[WIN32 SEH EXCEPTION]\nVersion: ");
+        write_bytes(&mut buf, &mut pos, env!("CARGO_PKG_VERSION").as_bytes());
+        write_bytes(&mut buf, &mut pos, b"\nArch: ");
+        write_bytes(&mut buf, &mut pos, std::env::consts::ARCH.as_bytes());
+        write_bytes(&mut buf, &mut pos, b"\nCode: ");
+        write_hex_u32(&mut buf, &mut pos, rec_ref.exception_code);
+        write_bytes(&mut buf, &mut pos, b"\nModuleBase: ");
+        write_hex_usize(&mut buf, &mut pos, base);
+        write_bytes(&mut buf, &mut pos, b"\nFaultAddress: ");
+        write_hex_usize(&mut buf, &mut pos, addr);
+        write_bytes(&mut buf, &mut pos, b"\nFaultOffset: ");
+        write_hex_usize(&mut buf, &mut pos, offset);
+        if rec_ref.exception_code == 0xC000_0005 && rec_ref.number_parameters >= 2 {
+            let kind = match rec_ref.exception_information[0] {
+                0 => b"READ" as &[u8],
+                1 => b"WRITE",
+                8 => b"DEP_EXEC",
+                _ => b"UNKNOWN",
+            };
+            write_bytes(&mut buf, &mut pos, b"\nAccessType: ");
+            write_bytes(&mut buf, &mut pos, kind);
+            write_bytes(&mut buf, &mut pos, b"\nTargetAddress: ");
+            write_hex_usize(&mut buf, &mut pos, rec_ref.exception_information[1]);
+        }
+        write_bytes(&mut buf, &mut pos, b"\n\n");
+
+        let path_len = unsafe { core::ptr::read(core::ptr::addr_of!(LOG_PATH_LEN)) };
+        if path_len > 0 {
+            let path_ptr = core::ptr::addr_of!(LOG_PATH_UTF16) as *const u16;
+            let handle = unsafe {
+                CreateFileW(
+                    path_ptr,
+                    GENERIC_WRITE,
+                    FILE_SHARE_READ,
+                    core::ptr::null(),
+                    OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    core::ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+                let mut new_pos: i64 = 0;
+                unsafe {
+                    let _ = SetFilePointerEx(handle, 0, &mut new_pos, FILE_END);
+                    let mut written: u32 = 0;
+                    let _ = WriteFile(
+                        handle,
+                        buf.as_ptr(),
+                        pos as u32,
+                        &mut written,
+                        core::ptr::null_mut(),
+                    );
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    pub fn install(path: &std::path::Path) {
+        use std::os::windows::ffi::OsStrExt;
+        let encoded: Vec<u16> = path.as_os_str().encode_wide().chain(core::iter::once(0)).collect();
+        if encoded.len() <= 520 {
+            unsafe {
+                let dst = core::ptr::addr_of_mut!(LOG_PATH_UTF16) as *mut u16;
+                core::ptr::copy_nonoverlapping(encoded.as_ptr(), dst, encoded.len());
+                LOG_PATH_LEN = encoded.len();
+                let _ = SetUnhandledExceptionFilter(Some(seh_exception_filter));
+            }
+        }
+    }
+}
+
 #[tauri::command]
 fn log_debug(msg: String) {
     write_debug_log(msg);
@@ -2832,6 +3130,9 @@ async fn get_session_command_history(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 // ==========================================
 pub fn run() {
+    install_panic_hook();
+    #[cfg(windows)]
+    win_seh_logger::install(&resolve_crash_log_path());
     log_debug("[RUST RUN] Entered run()!".to_string());
     let pty_manager = PtyManager::new();
     let command_manager = CommandManager::new();

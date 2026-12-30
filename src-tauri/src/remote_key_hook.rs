@@ -83,6 +83,7 @@ mod win_hook {
     const VK_TAB: u32 = 0x09;
     const VK_MENU: u32 = 0x12;
     const VK_ESCAPE: u32 = 0x1B;
+    #[allow(dead_code)]
     const VK_SPACE: u32 = 0x20;
     const VK_LWIN: u32 = 0x5B;
     const VK_RWIN: u32 = 0x5C;

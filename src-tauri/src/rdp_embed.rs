@@ -462,10 +462,10 @@ mod win_impl {
     }
 
     #[cfg(target_pointer_width = "32")]
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        #[link_name = "SetWindowLongW"]
-        fn SetWindowLongPtrW(hwnd: Hwnd, n_index: i32, dw_new_long: isize) -> isize;
+    #[allow(non_snake_case)]
+    #[inline]
+    unsafe fn SetWindowLongPtrW(hwnd: Hwnd, n_index: i32, dw_new_long: isize) -> isize {
+        unsafe { SetWindowLongW(hwnd, n_index, dw_new_long as i32) as isize }
     }
 
     #[repr(C)]
