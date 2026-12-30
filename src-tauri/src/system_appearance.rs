@@ -389,9 +389,9 @@ pub fn set_window_opacity(app: AppHandle, opacity: f64) -> Result<bool, String> 
             #[cfg(target_pointer_width = "64")]
             fn SetWindowLongPtrW(hwnd: *mut c_void, nindex: i32, dw_new_long: isize) -> isize;
             #[cfg(target_pointer_width = "32")]
-            fn GetWindowLongW(hwnd: *mut c_void, nindex: i32) -> isize;
+            fn GetWindowLongW(hwnd: *mut c_void, nindex: i32) -> i32;
             #[cfg(target_pointer_width = "32")]
-            fn SetWindowLongW(hwnd: *mut c_void, nindex: i32, dw_new_long: isize) -> isize;
+            fn SetWindowLongW(hwnd: *mut c_void, nindex: i32, dw_new_long: i32) -> i32;
             fn SetLayeredWindowAttributes(
                 hwnd: *mut c_void,
                 cr_key: u32,
@@ -423,7 +423,7 @@ pub fn set_window_opacity(app: AppHandle, opacity: f64) -> Result<bool, String> 
             #[cfg(target_pointer_width = "64")]
             let ex_style = GetWindowLongPtrW(hwnd_ptr, GWL_EXSTYLE);
             #[cfg(target_pointer_width = "32")]
-            let ex_style = GetWindowLongW(hwnd_ptr, GWL_EXSTYLE);
+            let ex_style = GetWindowLongW(hwnd_ptr, GWL_EXSTYLE) as isize;
 
             if alpha >= 255 {
                 if (ex_style & WS_EX_LAYERED) != 0 {
@@ -431,7 +431,7 @@ pub fn set_window_opacity(app: AppHandle, opacity: f64) -> Result<bool, String> 
                     #[cfg(target_pointer_width = "64")]
                     let _ = SetWindowLongPtrW(hwnd_ptr, GWL_EXSTYLE, next_style);
                     #[cfg(target_pointer_width = "32")]
-                    let _ = SetWindowLongW(hwnd_ptr, GWL_EXSTYLE, next_style);
+                    let _ = SetWindowLongW(hwnd_ptr, GWL_EXSTYLE, next_style as i32);
                     let _ = SetWindowPos(
                         hwnd_ptr,
                         std::ptr::null_mut(),
@@ -448,7 +448,7 @@ pub fn set_window_opacity(app: AppHandle, opacity: f64) -> Result<bool, String> 
                     #[cfg(target_pointer_width = "64")]
                     let _ = SetWindowLongPtrW(hwnd_ptr, GWL_EXSTYLE, next_style);
                     #[cfg(target_pointer_width = "32")]
-                    let _ = SetWindowLongW(hwnd_ptr, GWL_EXSTYLE, next_style);
+                    let _ = SetWindowLongW(hwnd_ptr, GWL_EXSTYLE, next_style as i32);
                 }
                 let _ = SetLayeredWindowAttributes(hwnd_ptr, 0, alpha, LWA_ALPHA);
             }

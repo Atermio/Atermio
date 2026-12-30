@@ -85,3 +85,14 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+# Diagnostic release profile that keeps line-table PDB symbols without changing normal release builds.
+[profile.release-diag]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"
+
+[patch.crates-io]
+# Fix 32-bit Windows (i686) ConPTY crash (0xc0000005 DEP_EXEC): kernel32!CreatePseudoConsole
+# uses stdcall (`extern "system"`), whereas upstream shared_library defaults to cdecl.
+shared_library = { path = "vendor/shared_library" }
