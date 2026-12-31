@@ -272,8 +272,95 @@ pub struct ExecutionReview {
 
 pub struct AiEngine;
 
+fn global_command_allowlist_store() -> &'static Mutex<Vec<String>> {
+    static ALLOWLIST: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    ALLOWLIST.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn normalize_allowlist_cmd(cmd: &str) -> String {
+    cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn wildcard_glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx: usize = 0;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[tauri::command]
+pub fn sync_global_command_allowlist(rules: Vec<String>) {
+    AiEngine::set_global_command_allowlist(rules);
+}
 
 impl AiEngine {
+    pub fn set_global_command_allowlist(rules: Vec<String>) {
+        let cleaned: Vec<String> = rules
+            .into_iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty() && r != "*")
+            .collect();
+        if let Ok(mut guard) = global_command_allowlist_store().lock() {
+            *guard = cleaned;
+        }
+    }
+
+    pub fn get_global_command_allowlist() -> Vec<String> {
+        global_command_allowlist_store()
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Checks whether a command matches any rule in an allowlist (exact normalized match or `*` glob).
+    /// Bare `*` rules are always ignored for safety.
+    pub fn matches_command_allowlist(command: &str, rules: &[String]) -> bool {
+        let norm_cmd = normalize_allowlist_cmd(command);
+        if norm_cmd.is_empty() {
+            return false;
+        }
+        for raw_rule in rules {
+            let norm_rule = normalize_allowlist_cmd(raw_rule);
+            if norm_rule.is_empty() || norm_rule == "*" {
+                continue;
+            }
+            if norm_rule.contains('*') {
+                if wildcard_glob_match(&norm_rule, &norm_cmd) {
+                    return true;
+                }
+            } else if norm_rule == norm_cmd {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn matches_global_command_allowlist(command: &str) -> bool {
+        let rules = Self::get_global_command_allowlist();
+        Self::matches_command_allowlist(command, &rules)
+    }
+
     /// Dispatch interactive command to LLM for thought process and command generation
     #[allow(clippy::too_many_arguments)]
     pub async fn generate_suggestion(
@@ -2089,9 +2176,11 @@ Live Terminal / Session Context:
                                         None => Self::assess_risk(&cmd_text),
                                     }
                                 };
-                                let needs_cmd_approval = active_approval_mode == "manual"
-                                    || (active_approval_mode == "safe" && cmd_risk != RiskLevel::Safe)
-                                    || cmd_risk == RiskLevel::Critical;
+                                let allowlisted = Self::matches_global_command_allowlist(&cmd_text);
+                                let needs_cmd_approval = !allowlisted
+                                    && (active_approval_mode == "manual"
+                                        || (active_approval_mode == "safe" && cmd_risk != RiskLevel::Safe)
+                                        || cmd_risk == RiskLevel::Critical);
 
                                 let mut cmd_step = CopilotCommandStep {
                                     request_id: req_id.clone(),
@@ -2103,6 +2192,8 @@ Live Terminal / Session Context:
                                     approval_mode: active_approval_mode.clone(),
                                     approval_state: if needs_cmd_approval {
                                         "waiting_approval".to_string()
+                                    } else if allowlisted {
+                                        "auto_approved_allowlist".to_string()
                                     } else if active_approval_mode == "full" {
                                         "auto_approved_full".to_string()
                                     } else {

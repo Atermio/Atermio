@@ -186,7 +186,24 @@ pub struct ScheduledTask {
     pub missed_run_policy: String,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    /// "command" | "ai_prompt"
+    #[serde(default = "default_execution_mode")]
+    pub execution_mode: String,
+    #[serde(default)]
     pub command: String,
+    #[serde(default)]
+    pub ai_prompt: Option<String>,
+    #[serde(default)]
+    pub skill_id: Option<String>,
+    /// "follow_global" (inherits main AI approval mode) | "standard" (Safe+Warning allowed, Critical blocked unless allowlisted) | "safe" (Safe only unless allowlisted)
+    #[serde(default = "default_ai_risk_policy")]
+    pub ai_risk_policy: String,
+    /// Max autonomous AI steps per host (0 = unlimited, soft ceiling 50)
+    #[serde(default = "default_ai_max_steps")]
+    pub ai_max_steps: u32,
+    /// Optional IDs of enabled outbound MCP servers this AI prompt task may invoke
+    #[serde(default)]
+    pub mcp_server_ids: Vec<String>,
     #[serde(default)]
     pub precheck_command: Option<String>,
     #[serde(default = "default_risk_safe")]
@@ -226,6 +243,18 @@ fn default_missed_policy() -> String {
 }
 fn default_timeout_ms() -> u64 {
     60_000
+}
+fn default_execution_mode() -> String {
+    "command".to_string()
+}
+fn default_ai_risk_policy() -> String {
+    "follow_global".to_string()
+}
+fn default_approval_mode() -> String {
+    "safe".to_string()
+}
+fn default_ai_max_steps() -> u32 {
+    10
 }
 fn default_risk_safe() -> String {
     "safe".to_string()
@@ -299,6 +328,14 @@ pub struct SchedulerAiRuntimeConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct SchedulerSkillHint {
+    pub id: String,
+    pub name: String,
+    pub instructions: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct SchedulerSyncPayload {
     #[serde(default)]
     pub tasks: Vec<ScheduledTask>,
@@ -310,6 +347,14 @@ pub struct SchedulerSyncPayload {
     pub sessions: Vec<crate::remote::RemoteSessionConfig>,
     #[serde(default)]
     pub ai_config: SchedulerAiRuntimeConfig,
+    #[serde(default)]
+    pub global_allowlist: Vec<String>,
+    #[serde(default = "default_approval_mode")]
+    pub approval_mode: String,
+    #[serde(default)]
+    pub skills: Vec<SchedulerSkillHint>,
+    #[serde(default)]
+    pub mcp_servers: Vec<crate::mcp::McpServerConfig>,
     #[serde(default = "default_true")]
     pub privacy_masking: bool,
     #[serde(default = "default_lang")]
@@ -394,6 +439,7 @@ impl SchedulerManager {
     }
 
     pub fn sync_state(&self, payload: SchedulerSyncPayload) {
+        crate::ai::AiEngine::set_global_command_allowlist(payload.global_allowlist.clone());
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *st = payload;
     }
@@ -529,55 +575,60 @@ impl SchedulerManager {
 
         let started_at_ms = now_epoch_ms();
         let run_id = format!("run-{}-{}", started_at_ms, &uuid::Uuid::new_v4().to_string()[..6]);
+        let is_ai_prompt_mode = task.execution_mode == "ai_prompt";
 
-        // Assess command risk & verify SHA-256 pre-authorization for unattended high-risk execution
-        let (risk_level, _reason) = crate::ai::AiEngine::assess_risk(&task.command);
-        let is_high_risk = risk_level != crate::ai::RiskLevel::Safe;
-        let expected_hash = compute_task_auth_hash(
-            &task.target_session_ids,
-            &task.command,
-            task.precheck_command.as_deref(),
-        );
-        if trigger != "manual" && is_high_risk {
-            let authorized = task.allow_unattended_high_risk
-                && task.authorization_hash.as_deref() == Some(expected_hash.as_str());
-            if !authorized {
-                let finished = now_epoch_ms();
-                let rec = ScheduledRunRecord {
-                    run_id: run_id.clone(),
-                    task_id: task.id.clone(),
-                    task_name: task.name.clone(),
-                    trigger: trigger.to_string(),
-                    started_at_ms,
-                    finished_at_ms: finished,
-                    duration_ms: finished.saturating_sub(started_at_ms),
-                    status: "blocked_auth".to_string(),
-                    host_results: vec![ScheduledHostRunResult {
-                        session_id: String::new(),
-                        session_name: task.name.clone(),
-                        host_label: "security-guard".to_string(),
-                        precheck_passed: None,
-                        exit_code: -1,
-                        duration_ms: 0,
-                        output: String::new(),
-                        error: Some(
-                            "Blocked unattended execution: high-risk task lacks valid local pre-authorization signature (re-confirm task in Scheduled Tasks UI)."
-                                .to_string(),
-                        ),
-                    }],
-                    rendered_report: None,
-                    report_file_path: None,
-                    raw_log_path: None,
-                    ai_summary: None,
-                    ai_diagnosis: None,
-                    diag_steps_run: 0,
-                    proposed_remediation: None,
-                    remediation_executed: None,
-                    email_sent: false,
-                    email_error: None,
-                };
-                self.persist_and_notify(app, &snapshot, &task, &rec).await;
-                return Ok(rec);
+        // Assess command risk & verify SHA-256 pre-authorization for unattended high-risk command execution.
+        // AI prompt mode enforces dynamic 3-tier risk checks + global allowlist per step instead.
+        if !is_ai_prompt_mode {
+            let (risk_level, _reason) = crate::ai::AiEngine::assess_risk(&task.command);
+            let is_high_risk = risk_level != crate::ai::RiskLevel::Safe
+                && !matches_command_allowlist(&task.command, &snapshot.global_allowlist);
+            let expected_hash = compute_task_auth_hash(
+                &task.target_session_ids,
+                &task.command,
+                task.precheck_command.as_deref(),
+            );
+            if trigger != "manual" && is_high_risk {
+                let authorized = task.allow_unattended_high_risk
+                    && task.authorization_hash.as_deref() == Some(expected_hash.as_str());
+                if !authorized {
+                    let finished = now_epoch_ms();
+                    let rec = ScheduledRunRecord {
+                        run_id: run_id.clone(),
+                        task_id: task.id.clone(),
+                        task_name: task.name.clone(),
+                        trigger: trigger.to_string(),
+                        started_at_ms,
+                        finished_at_ms: finished,
+                        duration_ms: finished.saturating_sub(started_at_ms),
+                        status: "blocked_auth".to_string(),
+                        host_results: vec![ScheduledHostRunResult {
+                            session_id: String::new(),
+                            session_name: task.name.clone(),
+                            host_label: "security-guard".to_string(),
+                            precheck_passed: None,
+                            exit_code: -1,
+                            duration_ms: 0,
+                            output: String::new(),
+                            error: Some(
+                                "Blocked unattended execution: high-risk task lacks valid local pre-authorization signature (re-confirm task in Scheduled Tasks UI)."
+                                    .to_string(),
+                            ),
+                        }],
+                        rendered_report: None,
+                        report_file_path: None,
+                        raw_log_path: None,
+                        ai_summary: None,
+                        ai_diagnosis: None,
+                        diag_steps_run: 0,
+                        proposed_remediation: None,
+                        remediation_executed: None,
+                        email_sent: false,
+                        email_error: None,
+                    };
+                    self.persist_and_notify(app, &snapshot, &task, &rec).await;
+                    return Ok(rec);
+                }
             }
         }
 
@@ -589,6 +640,17 @@ impl SchedulerManager {
 
         let mut host_results: Vec<ScheduledHostRunResult> = Vec::with_capacity(target_ids.len());
         let timeout_ms = task.timeout_ms.clamp(5_000, 600_000);
+        let mut ai_prompt_reports: Vec<String> = Vec::new();
+        let mut ai_prompt_proposed: Vec<String> = Vec::new();
+        let mut ai_prompt_steps_total: u32 = 0;
+        let mut ai_prompt_has_warning = false;
+        let mut ai_prompt_has_critical = false;
+
+        let linked_skill_instructions = task
+            .skill_id
+            .as_deref()
+            .and_then(|sid| snapshot.skills.iter().find(|s| s.id == sid))
+            .map(|s| s.instructions.as_str());
 
         for sid in &target_ids {
             let host_lock = self.get_host_lock(sid);
@@ -691,6 +753,42 @@ impl SchedulerManager {
                 }
             }
 
+            if is_ai_prompt_mode {
+                let ai_out = run_ai_prompt_task_on_host(
+                    app,
+                    &snapshot,
+                    &task,
+                    linked_skill_instructions,
+                    sid,
+                    &session_name,
+                    &host_label,
+                    sess_cfg.as_ref(),
+                    precheck_passed,
+                    timeout_ms,
+                )
+                .await;
+                ai_prompt_steps_total = ai_prompt_steps_total.saturating_add(ai_out.steps_run);
+                if ai_out.finding_status == "warning" {
+                    ai_prompt_has_warning = true;
+                } else if ai_out.finding_status == "critical" {
+                    ai_prompt_has_critical = true;
+                }
+                if let Some(rep) = ai_out.report_markdown {
+                    if target_ids.len() > 1 {
+                        ai_prompt_reports.push(format!("### {} (`{}`)\n\n{}", session_name, host_label, rep));
+                    } else {
+                        ai_prompt_reports.push(rep);
+                    }
+                }
+                for p in ai_out.proposed_actions {
+                    if !ai_prompt_proposed.contains(&p) {
+                        ai_prompt_proposed.push(p);
+                    }
+                }
+                host_results.push(ai_out.host_result);
+                continue;
+            }
+
             // Main command execution
             let exec_fut = crate::ai::AiEngine::execute_copilot_terminal_command_with_origin(
                 Some(app),
@@ -752,7 +850,13 @@ impl SchedulerManager {
         let all_precheck_skipped = !host_results.is_empty()
             && host_results.iter().all(|h| h.precheck_passed == Some(false));
         let status = if failed_count == 0 {
-            "success".to_string()
+            if is_ai_prompt_mode && ai_prompt_has_critical {
+                "failed".to_string()
+            } else if is_ai_prompt_mode && ai_prompt_has_warning {
+                "warning".to_string()
+            } else {
+                "success".to_string()
+            }
         } else if all_precheck_skipped {
             "skipped_precheck".to_string()
         } else if failed_count < host_results.len() {
@@ -761,14 +865,18 @@ impl SchedulerManager {
             "failed".to_string()
         };
 
-        // 4-Tier Failure AI Handling
+        // 4-Tier Failure AI Handling (command mode) or AI Prompt collected metrics
         let mut ai_diagnosis: Option<String> = None;
-        let mut diag_steps_run: u32 = 0;
-        let mut proposed_remediation: Option<Vec<String>> = None;
+        let mut diag_steps_run: u32 = ai_prompt_steps_total;
+        let mut proposed_remediation: Option<Vec<String>> = if ai_prompt_proposed.is_empty() {
+            None
+        } else {
+            Some(ai_prompt_proposed)
+        };
         let mut remediation_executed: Option<String> = None;
         let mut updated_remediation_ts: Option<u64> = None;
 
-        if failed_count > 0 && task.on_failure.ai_policy != "off" && has_ai_config(&snapshot.ai_config) {
+        if !is_ai_prompt_mode && failed_count > 0 && task.on_failure.ai_policy != "off" && has_ai_config(&snapshot.ai_config) {
             if let Some(first_failed) = host_results.iter().find(|h| h.exit_code != 0 || h.error.is_some()) {
                 let fail_sess = if first_failed.session_id == "local" {
                     None
@@ -823,9 +931,13 @@ impl SchedulerManager {
             }
         }
 
-        // Optional AI Summary
-        let mut ai_summary: Option<String> = None;
-        if task.output.enable_ai_summary {
+        // Optional AI Summary (in ai_prompt mode, reuse the autonomous AI report directly)
+        let mut ai_summary: Option<String> = if is_ai_prompt_mode && !ai_prompt_reports.is_empty() {
+            Some(ai_prompt_reports.join("\n\n---\n\n"))
+        } else {
+            None
+        };
+        if ai_summary.is_none() && task.output.enable_ai_summary {
             if has_ai_config(&snapshot.ai_config) {
                 match generate_ai_run_summary(
                     &snapshot.ai_config,
@@ -877,12 +989,24 @@ impl SchedulerManager {
         let mut rendered_report: Option<String> = None;
         let mut report_file_path: Option<String> = None;
         if let Some(tpl_id) = task.output.template_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let localized_builtins = builtin_report_templates_for_lang(&snapshot.language);
             let tpl = snapshot
                 .templates
                 .iter()
                 .find(|t| t.id == tpl_id)
                 .cloned()
-                .or_else(|| builtin_report_templates().into_iter().find(|t| t.id == tpl_id));
+                .map(|t| {
+                    if t.builtin {
+                        localized_builtins
+                            .iter()
+                            .find(|b| b.id == t.id)
+                            .cloned()
+                            .unwrap_or(t)
+                    } else {
+                        t
+                    }
+                })
+                .or_else(|| localized_builtins.into_iter().find(|t| t.id == tpl_id));
             if let Some(template) = tpl {
                 let rendered = render_report_template(
                     &template.content,
@@ -897,6 +1021,7 @@ impl SchedulerManager {
                     ai_summary.as_deref().unwrap_or(""),
                     ai_diagnosis.as_deref().unwrap_or(""),
                     remediation_executed.as_deref().unwrap_or(""),
+                    &snapshot.language,
                 );
                 let ext = match template.format.as_str() {
                     "html" => "html",
@@ -1024,7 +1149,10 @@ impl SchedulerManager {
                 });
             let severity = if record.status == "success" {
                 "info"
-            } else if record.status == "partial_failure" || record.status == "skipped_precheck" {
+            } else if record.status == "warning"
+                || record.status == "partial_failure"
+                || record.status == "skipped_precheck"
+            {
                 "warning"
             } else {
                 "error"
@@ -1279,7 +1407,35 @@ fn is_task_due_at(task: &ScheduledTask, now_dt: chrono::DateTime<Local>, prev_mi
 // Template Rendering & Raw Log Archiving
 // ============================================================================
 
-pub fn builtin_report_templates() -> Vec<ReportTemplate> {
+pub fn builtin_report_templates_for_lang(language: &str) -> Vec<ReportTemplate> {
+    if language.to_lowercase().starts_with("zh") {
+        return vec![
+            ReportTemplate {
+                id: "tpl-linux-patrol".to_string(),
+                name: "Linux 服务器智能巡检报告".to_string(),
+                format: "markdown".to_string(),
+                builtin: true,
+                updated_at_ms: 0,
+                content: "# {{task.name}} — 智能巡检报告\n\n- **运行 ID**: `{{run.id}}`\n- **执行时间**: {{run.date}}\n- **运行状态**: `{{run.status}}` ({{run.duration_ms}}ms)\n- **触发方式**: {{run.trigger}}\n\n## 主机执行汇总\n\n{{hosts_table}}\n\n## AI 巡检总结\n\n{{ai.summary}}\n\n## AI 根因诊断\n\n{{ai.diagnosis}}\n\n## 自愈执行轨迹\n\n{{remediation}}\n\n## 原样脱敏日志\n\n```text\n{{raw_output}}\n```\n".to_string(),
+            },
+            ReportTemplate {
+                id: "tpl-switch-health".to_string(),
+                name: "网络设备健康巡检报告".to_string(),
+                format: "markdown".to_string(),
+                builtin: true,
+                updated_at_ms: 0,
+                content: "# 网络设备巡检报告：{{task.name}}\n\n> 生成时间：{{run.date}} | 状态：**{{run.status}}**\n\n### 巡检设备列表\n{{hosts_table}}\n\n### AI 核心发现\n{{ai.summary}}\n\n### 异常诊断\n{{ai.diagnosis}}\n\n### 脱敏回显记录\n```text\n{{raw_output}}\n```\n".to_string(),
+            },
+            ReportTemplate {
+                id: "tpl-ops-json".to_string(),
+                name: "结构化 JSON 审计导出".to_string(),
+                format: "json".to_string(),
+                builtin: true,
+                updated_at_ms: 0,
+                content: "{\n  \"task\": \"{{task.name}}\",\n  \"run_id\": \"{{run.id}}\",\n  \"date\": \"{{run.date}}\",\n  \"status\": \"{{run.status}}\",\n  \"duration_ms\": {{run.duration_ms}},\n  \"hosts\": \"{{host.summary}}\"\n}\n".to_string(),
+            },
+        ];
+    }
     vec![
         ReportTemplate {
             id: "tpl-linux-patrol".to_string(),
@@ -1322,7 +1478,9 @@ pub fn render_report_template(
     ai_summary: &str,
     ai_diagnosis: &str,
     remediation: &str,
+    language: &str,
 ) -> String {
+    let is_zh = language.to_lowercase().starts_with("zh");
     let dt_str = Local
         .timestamp_millis_opt(started_at_ms as i64)
         .single()
@@ -1335,7 +1493,11 @@ pub fn render_report_template(
         .collect::<Vec<_>>()
         .join("; ");
 
-    let mut table = String::from("| Session | Host | Exit Code | Duration | Error |\n| :--- | :--- | :---: | :---: | :--- |\n");
+    let mut table = String::from(if is_zh {
+        "| 会话 | 主机 | 退出码 | 耗时 | 错误 |\n| :--- | :--- | :---: | :---: | :--- |\n"
+    } else {
+        "| Session | Host | Exit Code | Duration | Error |\n| :--- | :--- | :---: | :---: | :--- |\n"
+    });
     for h in host_results {
         table.push_str(&format!(
             "| {} | `{}` | `{}` | {}ms | {} |\n",
@@ -1346,6 +1508,19 @@ pub fn render_report_template(
             h.error.as_deref().unwrap_or("-").replace('|', "\\|")
         ));
     }
+
+    let empty_ai_summary = if is_zh {
+        "（未启用或暂无内容）"
+    } else {
+        "(Not enabled or unavailable)"
+    };
+    let empty_ai_diag = if is_zh {
+        "（本次巡检无故障诊断项）"
+    } else {
+        "(No failure diagnosis needed)"
+    };
+    let empty_remediation = if is_zh { "（无）" } else { "(None)" };
+    let empty_grep = if is_zh { "（无匹配）" } else { "(no match)" };
 
     let mut out = template
         .replace("{{task.name}}", &task.name)
@@ -1361,7 +1536,7 @@ pub fn render_report_template(
         .replace(
             "{{ai.summary}}",
             if ai_summary.trim().is_empty() {
-                "(Not enabled or unavailable)"
+                empty_ai_summary
             } else {
                 ai_summary
             },
@@ -1369,7 +1544,7 @@ pub fn render_report_template(
         .replace(
             "{{ai.diagnosis}}",
             if ai_diagnosis.trim().is_empty() {
-                "(No failure diagnosis needed)"
+                empty_ai_diag
             } else {
                 ai_diagnosis
             },
@@ -1377,7 +1552,7 @@ pub fn render_report_template(
         .replace(
             "{{remediation}}",
             if remediation.trim().is_empty() {
-                "(None)"
+                empty_remediation
             } else {
                 remediation
             },
@@ -1396,7 +1571,7 @@ pub fn render_report_template(
             .take(10)
             .collect();
         let replacement = if matched.is_empty() {
-            "(no match)".to_string()
+            empty_grep.to_string()
         } else {
             matched.join("\n")
         };
@@ -1419,7 +1594,16 @@ fn format_raw_scheduled_log(
         "[SCHEDULED] Task: {} ({}) | Run: {} | Trigger: {} | Status: {}\n",
         task.name, task.id, run_id, trigger, status
     );
-    out.push_str(&format!("[SCHEDULED] Command: {}\n", task.command));
+    if task.execution_mode == "ai_prompt" {
+        out.push_str(&format!(
+            "[SCHEDULED] Mode: ai_prompt | RiskPolicy: {} | Skill: {}\n[SCHEDULED] Prompt: {}\n",
+            task.ai_risk_policy,
+            task.skill_id.as_deref().unwrap_or("none"),
+            task.ai_prompt.as_deref().unwrap_or("").trim()
+        ));
+    } else {
+        out.push_str(&format!("[SCHEDULED] Command: {}\n", task.command));
+    }
     for h in host_results {
         out.push_str(&format!(
             "\n--- [SCHEDULED HOST: {} ({}) | exit={} | {}ms] ---\n",
@@ -1686,9 +1870,9 @@ async fn generate_ai_run_summary(
 ) -> Result<String, String> {
     let is_zh = language.to_lowercase().starts_with("zh");
     let sys = if is_zh {
-        "你是资深 SRE 运维助手。请根据定时巡检结果输出简洁、结构化的 Markdown 总结：1) 总体健康评级（正常/关注/严重）；2) 关键异常与指标摘要；3) 建议行动。严禁编造未在输出中出现的指标。"
+        "你是资深 SRE 运维助手。请严格使用简体中文（无论日志或命令输出为英文还是中文）根据定时巡检结果输出简洁、结构化的 Markdown 总结：1) 总体健康评级（正常/关注/严重）；2) 关键异常与指标摘要；3) 建议行动。严禁编造未在输出中出现的指标。"
     } else {
-        "You are a senior SRE operations assistant. Produce a concise, structured Markdown summary for a scheduled patrol run: 1) Health Rating (Healthy/Warning/Critical); 2) Key metrics & anomalies; 3) Recommended actions. Never invent numbers absent from the output."
+        "You are a senior SRE operations assistant. Write strictly in English. Produce a concise, structured Markdown summary for a scheduled patrol run: 1) Health Rating (Healthy/Warning/Critical); 2) Key metrics & anomalies; 3) Recommended actions. Never invent numbers absent from the output."
     };
     let mut context = format!(
         "Task: {}\nCommand: {}\nStatus: {}\n",
@@ -1820,6 +2004,530 @@ async fn run_ai_readonly_diagnosis(
     (final_diag, steps_used, proposed)
 }
 
+/// Checks whether a command matches any rule in the global or task allowlist.
+pub fn matches_command_allowlist(command: &str, rules: &[String]) -> bool {
+    crate::ai::AiEngine::matches_command_allowlist(command, rules)
+}
+
+pub fn resolve_effective_ai_risk_policy(ai_risk_policy: &str, global_approval_mode: &str) -> &'static str {
+    match ai_risk_policy {
+        "safe" => "safe",
+        "standard" => "standard",
+        _ => {
+            // "follow_global": maps main AI approval mode (`full` -> standard; `safe`/`manual` -> safe unattended).
+            if global_approval_mode == "full" {
+                "standard"
+            } else {
+                "safe"
+            }
+        }
+    }
+}
+
+/// Evaluates whether an AI-generated command is permitted under the 3-tier Agent risk policy
+/// (`standard`: Safe+Warning allowed, Critical blocked unless allowlisted; `safe`: Safe only unless allowlisted).
+/// Returns `(allowed, matched_via_allowlist)`.
+pub fn is_ai_command_permitted(
+    cmd: &str,
+    risk: &crate::ai::RiskLevel,
+    ai_risk_policy: &str,
+    global_allowlist: &[String],
+    task_remediations: &[ScheduledRemediationAction],
+) -> (bool, bool) {
+    let policy_allowed = match ai_risk_policy {
+        "safe" => *risk == crate::ai::RiskLevel::Safe,
+        _ => *risk != crate::ai::RiskLevel::Critical, // "standard" allows Safe + Warning
+    };
+    if policy_allowed {
+        return (true, false);
+    }
+    if matches_command_allowlist(cmd, global_allowlist)
+        || crate::ai::AiEngine::matches_global_command_allowlist(cmd)
+    {
+        return (true, true);
+    }
+    let task_cmds: Vec<String> = task_remediations.iter().map(|r| r.command.clone()).collect();
+    if matches_command_allowlist(cmd, &task_cmds) {
+        return (true, true);
+    }
+    (false, false)
+}
+
+struct AiPromptHostOutcome {
+    host_result: ScheduledHostRunResult,
+    report_markdown: Option<String>,
+    finding_status: String,
+    steps_run: u32,
+    proposed_actions: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ai_prompt_task_on_host(
+    app: &AppHandle,
+    snapshot: &SchedulerSyncPayload,
+    task: &ScheduledTask,
+    linked_skill_instructions: Option<&str>,
+    session_id: &str,
+    session_name: &str,
+    host_label: &str,
+    sess_cfg: Option<&crate::remote::RemoteSessionConfig>,
+    precheck_passed: Option<bool>,
+    timeout_ms: u64,
+) -> AiPromptHostOutcome {
+    let started = std::time::Instant::now();
+    if !has_ai_config(&snapshot.ai_config) {
+        return AiPromptHostOutcome {
+            host_result: ScheduledHostRunResult {
+                session_id: session_id.to_string(),
+                session_name: session_name.to_string(),
+                host_label: host_label.to_string(),
+                precheck_passed,
+                exit_code: -1,
+                duration_ms: started.elapsed().as_millis() as u64,
+                output: String::new(),
+                error: Some(
+                    "AI prompt task requires an AI API key/model configured in Settings -> AI."
+                        .to_string(),
+                ),
+            },
+            report_markdown: None,
+            finding_status: "critical".to_string(),
+            steps_run: 0,
+            proposed_actions: Vec::new(),
+        };
+    }
+
+    let user_goal = task
+        .ai_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| linked_skill_instructions.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    if user_goal.is_empty() {
+        return AiPromptHostOutcome {
+            host_result: ScheduledHostRunResult {
+                session_id: session_id.to_string(),
+                session_name: session_name.to_string(),
+                host_label: host_label.to_string(),
+                precheck_passed,
+                exit_code: -1,
+                duration_ms: started.elapsed().as_millis() as u64,
+                output: String::new(),
+                error: Some("AI prompt task has an empty prompt and no linked skill instructions.".to_string()),
+            },
+            report_markdown: None,
+            finding_status: "critical".to_string(),
+            steps_run: 0,
+            proposed_actions: Vec::new(),
+        };
+    }
+
+    let max_steps = if task.ai_max_steps == 0 {
+        UNLIMITED_DIAG_SOFT_CEILING
+    } else {
+        task.ai_max_steps.min(UNLIMITED_DIAG_SOFT_CEILING)
+    };
+    let effective_policy =
+        resolve_effective_ai_risk_policy(&task.ai_risk_policy, &snapshot.approval_mode);
+    let is_zh = snapshot.language.to_lowercase().starts_with("zh");
+    let policy_desc = if effective_policy == "safe" {
+        if is_zh {
+            "当前策略为【严格只读】：仅允许执行只读检查命令，严禁执行任何修改/清理/重启命令。"
+        } else {
+            "Current policy is STRICT READ-ONLY: only read-only inspection commands are allowed; never execute mutating/cleanup/restart commands."
+        }
+    } else if is_zh {
+        "当前策略为【常规运维放行+高危拦截】：允许执行只读巡检和常规维护（如安全清理旧日志、截断日志、重启普通应用服务），但严禁危及系统或数据安全的高危破坏性操作（如 rm -rf /、mkfs、dd、DROP DATABASE、系统关机重启），高危建议请放入 proposed_actions。"
+    } else {
+        "Current policy is STANDARD OPS: read-only inspection and routine maintenance (e.g. safe log cleanup/rotation) are allowed, while destructive system/data operations (e.g. rm -rf /, mkfs, dd, DROP DATABASE, reboot/shutdown) are forbidden and must be placed into proposed_actions instead."
+    };
+
+    // Discover tools from any opted-in enabled Outbound MCP servers for this task
+    let mut mcp_tool_lookup: HashMap<String, (crate::mcp::McpServerConfig, String)> = HashMap::new();
+    let mut mcp_tool_catalog_lines: Vec<String> = Vec::new();
+    if !task.mcp_server_ids.is_empty() {
+        for srv_id in &task.mcp_server_ids {
+            let Some(srv) = snapshot
+                .mcp_servers
+                .iter()
+                .find(|m| m.enabled && m.id == *srv_id)
+            else {
+                continue;
+            };
+            match tokio::time::timeout(
+                Duration::from_secs(12),
+                crate::mcp::discover_server_tools(srv),
+            )
+            .await
+            {
+                Ok(Ok(tools)) => {
+                    for tool in tools.into_iter().take(24) {
+                        let schema_compact = serde_json::to_string(&tool.input_schema)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        let schema_short: String = schema_compact.chars().take(220).collect();
+                        mcp_tool_catalog_lines.push(format!(
+                            "- `{}`: {} | schema: {}",
+                            tool.qualified_name,
+                            tool.description.chars().take(140).collect::<String>(),
+                            schema_short
+                        ));
+                        mcp_tool_lookup.insert(tool.qualified_name, (srv.clone(), tool.name));
+                    }
+                }
+                Ok(Err(e)) => {
+                    mcp_tool_catalog_lines.push(format!(
+                        "- [MCP '{}' unavailable: {}]",
+                        srv.name,
+                        e.chars().take(180).collect::<String>()
+                    ));
+                }
+                Err(_) => {
+                    mcp_tool_catalog_lines.push(format!(
+                        "- [MCP '{}' discovery timed out (12s)]",
+                        srv.name
+                    ));
+                }
+            }
+        }
+    }
+
+    let has_mcp_tools = !mcp_tool_lookup.is_empty();
+    let mcp_schema_hint = if has_mcp_tools {
+        if is_zh {
+            ", \"next_mcp_tool\": {\"qualified_name\": \"可用MCP工具全名\", \"arguments\": {}} 或 null（与 next_command 二选一）"
+        } else {
+            ", \"next_mcp_tool\": {\"qualified_name\": \"mcp_tool_name\", \"arguments\": {}} or null (choose either next_command or next_mcp_tool)"
+        }
+    } else {
+        ""
+    };
+
+    let sys = if is_zh {
+        format!(
+            "你是自动化运维 AI 巡检与执行专家，正在无人值守定时任务中操作目标主机。{}\n【强制语言要求】当前软件界面语言为简体中文。无论任务提示词、技能 SOP 或主机命令回显是英文还是中文，你的 `reason`、`report_markdown`（包含所有标题、摘要、风险评级、检查项表格、异常发现与加固建议）都必须全程使用简体中文输出。\n【严格输出协议】你必须且只能输出单个纯 JSON 对象，禁止在 JSON 前后附加任何 bash 代码块、解释文字或 markdown 围栏，格式如下：\n{{\"done\": bool, \"next_command\": \"下一条要执行的单条或多行shell命令，完成或调用MCP时为null\"{}, \"reason\": \"用简体中文简短说明本步目的\", \"finding_status\": \"ok|warning|critical\", \"report_markdown\": \"当done=true时输出结构化简体中文Markdown报告（含巡检结论、关键指标/风险项表格、加固或后续建议）\", \"proposed_actions\": [\"需要人工确认的高危修复/加固命令\"]}}",
+            policy_desc, mcp_schema_hint
+        )
+    } else {
+        format!(
+            "You are an autonomous DevOps inspection and maintenance AI running inside an unattended scheduled task. {}\n[MANDATORY LANGUAGE] The application UI language is English. Regardless of prompt, SOP, or host output language, write `reason` and `report_markdown` (all headings, summary, risk table, findings, and recommendations) strictly in English.\n[STRICT OUTPUT PROTOCOL] Output ONLY a single raw JSON object with NO bash blocks, NO markdown fences, and NO prose before/after the JSON:\n{{\"done\": bool, \"next_command\": \"next shell command to run or null when done/calling MCP\"{}, \"reason\": \"brief step purpose in English\", \"finding_status\": \"ok|warning|critical\", \"report_markdown\": \"structured English Markdown report when done=true (summary, key findings/metrics table, recommendations)\", \"proposed_actions\": [\"high-risk commands requiring operator approval\"]}}",
+            policy_desc, mcp_schema_hint
+        )
+    };
+
+    let mut transcript = format!(
+        "Task: {}\nTarget Host: {} ({})\nSession Type: {}\nObjective / Prompt:\n{}\n",
+        task.name,
+        session_name,
+        host_label,
+        sess_cfg
+            .map(|s| s.session_type.as_str())
+            .unwrap_or("local"),
+        user_goal
+    );
+    if !mcp_tool_catalog_lines.is_empty() {
+        transcript.push_str("\nAvailable External Outbound MCP Tools (prefer read-only queries):\n");
+        for line in &mcp_tool_catalog_lines {
+            transcript.push_str(line);
+            transcript.push('\n');
+        }
+    }
+    if let Some(skill_instr) = linked_skill_instructions {
+        let trimmed_skill = skill_instr.trim();
+        if !trimmed_skill.is_empty() && trimmed_skill != user_goal {
+            transcript.push_str(&format!("\nLinked Skill SOP:\n{}\n", trimmed_skill));
+        }
+    }
+    if !task.command.trim().is_empty() && task.command.trim() != "hostname" {
+        transcript.push_str(&format!("\nReference Commands:\n{}\n", task.command.trim()));
+    }
+
+    let mut step_trace = String::new();
+    let mut steps_run: u32 = 0;
+    let mut final_report: Option<String> = None;
+    let mut finding_status = "ok".to_string();
+    let mut proposed_actions: Vec<String> = Vec::new();
+    let mut fatal_err: Option<String> = None;
+    let mut invalid_json_retries: u8 = 0;
+    let per_step_timeout = Duration::from_millis(timeout_ms.clamp(10_000, 120_000));
+
+    for step_idx in 0..max_steps {
+        let raw_reply = match call_scheduler_llm(&snapshot.ai_config, &sys, &transcript).await {
+            Ok(r) => r,
+            Err(e) => {
+                fatal_err = Some(format!("AI step {} failed: {}", step_idx + 1, e));
+                step_trace.push_str(&format!("[AI ERROR step {}] {}\n", step_idx + 1, e));
+                break;
+            }
+        };
+
+        let Some(obj) = extract_json_object(&raw_reply) else {
+            // Never leak raw command drafts or unparsed JSON step objects as a final Markdown report.
+            if invalid_json_retries < 2 && step_idx + 1 < max_steps {
+                invalid_json_retries += 1;
+                transcript.push_str(
+                    "\n[System Format Error] Your previous reply could not be parsed as a single JSON object. Reply ONLY with a raw JSON object starting with `{` and ending with `}` (no bash blocks, no prose outside JSON).\n",
+                );
+                continue;
+            }
+            let looks_like_draft = raw_reply.contains("\"next_command\"")
+                || raw_reply.contains("\"done\"")
+                || raw_reply.contains("```bash");
+            if !looks_like_draft && !raw_reply.trim().is_empty() {
+                final_report = Some(raw_reply.trim().to_string());
+            }
+            break;
+        };
+
+        if let Some(fs) = obj.get("finding_status").and_then(|v| v.as_str()) {
+            let norm = fs.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "ok" | "warning" | "critical") {
+                finding_status = norm;
+            }
+        }
+        if let Some(rep) = obj
+            .get("report_markdown")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            final_report = Some(rep.to_string());
+        }
+        if let Some(arr) = obj.get("proposed_actions").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(c) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !proposed_actions.iter().any(|x| x == c) && proposed_actions.len() < 10 {
+                        proposed_actions.push(c.to_string());
+                    }
+                }
+            }
+        }
+
+        let done = obj.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+        let next_cmd = obj
+            .get("next_command")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let next_mcp_call = obj
+            .get("next_mcp_tool")
+            .and_then(|v| v.as_object())
+            .and_then(|m| {
+                let qn = m
+                    .get("qualified_name")
+                    .or_else(|| m.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let args = m
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                Some((qn.to_string(), args))
+            });
+        let reason = obj
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+
+        if done || (next_cmd.is_none() && next_mcp_call.is_none()) || step_idx + 1 >= max_steps {
+            break;
+        }
+
+        if let Some((qname, mcp_args)) = next_mcp_call {
+            steps_run += 1;
+            let step_start = std::time::Instant::now();
+            if let Some((srv, raw_tool_name)) = mcp_tool_lookup.get(&qname) {
+                let mcp_fut = crate::mcp::invoke_server_tool(srv, raw_tool_name, mcp_args.clone());
+                match tokio::time::timeout(Duration::from_secs(25), mcp_fut).await {
+                    Ok(Ok(raw_res)) => {
+                        let clean = combine_and_clean_output(&raw_res, "", snapshot.privacy_masking);
+                        let step_ms = step_start.elapsed().as_millis() as u64;
+                        let entry = format!(
+                            "[AI Step {} | MCP TOOL {} | {}ms] ({})\nargs: {}\n{}\n",
+                            steps_run,
+                            qname,
+                            step_ms,
+                            reason,
+                            serde_json::to_string(&mcp_args).unwrap_or_default(),
+                            clean.chars().take(3000).collect::<String>()
+                        );
+                        step_trace.push_str(&entry);
+                        step_trace.push('\n');
+                        transcript.push_str(&format!("\n{}\n", entry));
+                    }
+                    Ok(Err(e)) => {
+                        let entry = format!(
+                            "[AI Step {} | MCP TOOL {} | ERROR] ({})\nError: {}\n",
+                            steps_run, qname, reason, e
+                        );
+                        step_trace.push_str(&entry);
+                        step_trace.push('\n');
+                        transcript.push_str(&format!("\n{}\n", entry));
+                    }
+                    Err(_) => {
+                        let entry = format!(
+                            "[AI Step {} | MCP TOOL {} | TIMEOUT 25000ms] ({})\n",
+                            steps_run, qname, reason
+                        );
+                        step_trace.push_str(&entry);
+                        step_trace.push('\n');
+                        transcript.push_str(&format!("\n{}\n", entry));
+                    }
+                }
+            } else {
+                let entry = format!(
+                    "[AI Step {} | MCP TOOL {} | NOT FOUND] Tool is not enabled for this task.\n",
+                    steps_run, qname
+                );
+                step_trace.push_str(&entry);
+                transcript.push_str(&format!("\n{}\n", entry));
+            }
+            continue;
+        }
+
+        let cmd = next_cmd.unwrap();
+        let (risk, risk_reason) = crate::ai::AiEngine::assess_risk(cmd);
+        let (allowed, via_allowlist) = is_ai_command_permitted(
+            cmd,
+            &risk,
+            effective_policy,
+            &snapshot.global_allowlist,
+            &task.on_failure.allowlisted_remediations,
+        );
+
+        if !allowed {
+            let reject_msg = format!(
+                "[SECURITY GUARD REJECTED] risk={:?} cmd=`{}` reason={}",
+                risk,
+                cmd,
+                risk_reason.as_deref().unwrap_or("policy restriction")
+            );
+            step_trace.push_str(&reject_msg);
+            step_trace.push('\n');
+            if !proposed_actions.iter().any(|x| x == cmd) && proposed_actions.len() < 10 {
+                proposed_actions.push(cmd.to_string());
+            }
+            transcript.push_str(&format!(
+                "\n{}\nThis command was blocked by the active risk policy ({}). Do NOT retry blocked destructive commands; either continue with permitted inspection commands or finish with done=true and include it in proposed_actions.\n",
+                reject_msg, task.ai_risk_policy
+            ));
+            continue;
+        }
+
+        steps_run += 1;
+        let step_start = std::time::Instant::now();
+        let tag = if via_allowlist {
+            format!("risk={:?} [ALLOWLIST_OVERRIDE]", risk)
+        } else {
+            format!("risk={:?}", risk)
+        };
+        let fut = crate::ai::AiEngine::execute_copilot_terminal_command_with_origin(
+            Some(app),
+            sess_cfg,
+            cmd,
+            "auto",
+            None,
+            "scheduled",
+        );
+        match tokio::time::timeout(per_step_timeout, fut).await {
+            Ok(Ok((out, _))) => {
+                let clean = combine_and_clean_output(&out.stdout, &out.stderr, snapshot.privacy_masking);
+                let step_ms = step_start.elapsed().as_millis() as u64;
+                let entry = format!(
+                    "[AI Step {} | {} | exit={} | {}ms] ({})\n$ {}\n{}\n",
+                    steps_run,
+                    tag,
+                    out.exit_code,
+                    step_ms,
+                    reason,
+                    cmd,
+                    clean.chars().take(3000).collect::<String>()
+                );
+                step_trace.push_str(&entry);
+                step_trace.push('\n');
+                transcript.push_str(&format!("\n{}\n", entry));
+            }
+            Ok(Err(e)) => {
+                let entry = format!(
+                    "[AI Step {} | {} | ERROR] ({})\n$ {}\nError: {}\n",
+                    steps_run, tag, reason, cmd, e
+                );
+                step_trace.push_str(&entry);
+                step_trace.push('\n');
+                transcript.push_str(&format!("\n{}\n", entry));
+            }
+            Err(_) => {
+                let entry = format!(
+                    "[AI Step {} | {} | TIMEOUT {}ms] ({})\n$ {}\n",
+                    steps_run,
+                    tag,
+                    per_step_timeout.as_millis(),
+                    reason,
+                    cmd
+                );
+                step_trace.push_str(&entry);
+                step_trace.push('\n');
+                transcript.push_str(&format!("\n{}\n", entry));
+            }
+        }
+    }
+
+    // If loop ended without a clean Markdown final report, request a dedicated pure-Markdown synthesis
+    // in the user's software language so raw JSON or unexecuted command blocks never leak into the report.
+    let report_looks_raw_json = final_report
+        .as_deref()
+        .map(|s| {
+            let t = s.trim();
+            t.starts_with('{') || t.contains("\"next_command\"") || t.contains("\"done\": false")
+        })
+        .unwrap_or(false);
+    if (final_report.is_none() || report_looks_raw_json) && fatal_err.is_none() {
+        let synth_sys = if is_zh {
+            "你是资深 SRE 与 Linux 安全审计专家。请严格使用简体中文输出一份清晰、结构化的 Markdown 巡检报告（不要输出 JSON，不要输出未执行的命令草稿），包含：1) 总体风险评级（正常/关注/严重）；2) 各检查维度结果与关键数据汇总表；3) 发现的风险项与具体加固建议。严禁编造未在采集输出中出现的数据。"
+        } else {
+            "You are a senior SRE and Linux security audit expert. Write strictly in English and output a clean, structured Markdown patrol report (NO JSON, NO unexecuted command drafts) containing: 1) Overall Health/Risk Rating; 2) Key Findings & Metrics Summary Table; 3) Identified Risks and Actionable Recommendations. Never invent data absent from the collected output."
+        };
+        let synth_prompt = format!(
+            "{}\n\n[System] Data collection has concluded. Produce the final Markdown report summarizing all verified findings above.",
+            transcript
+        );
+        if let Ok(raw) = call_scheduler_llm(&snapshot.ai_config, synth_sys, &synth_prompt).await {
+            if let Some(obj) = extract_json_object(&raw) {
+                if let Some(rep) = obj
+                    .get("report_markdown")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    final_report = Some(rep.to_string());
+                }
+            } else if !raw.trim().is_empty() {
+                final_report = Some(raw.trim().to_string());
+            }
+        }
+    }
+
+    let exit_code = if fatal_err.is_some() { -1 } else { 0 };
+    AiPromptHostOutcome {
+        host_result: ScheduledHostRunResult {
+            session_id: session_id.to_string(),
+            session_name: session_name.to_string(),
+            host_label: host_label.to_string(),
+            precheck_passed,
+            exit_code,
+            duration_ms: started.elapsed().as_millis() as u64,
+            output: step_trace.trim_end().to_string(),
+            error: fatal_err,
+        },
+        report_markdown: final_report,
+        finding_status,
+        steps_run,
+        proposed_actions,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_allowlisted_remediation(
     app: &AppHandle,
@@ -1903,6 +2611,20 @@ async fn try_allowlisted_remediation(
     Some(trace)
 }
 
+fn is_preferred_scheduler_json(val: &serde_json::Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.contains_key("done")
+        || obj.contains_key("next_command")
+        || obj.contains_key("next_mcp_tool")
+        || obj.contains_key("next_readonly_command")
+        || obj.contains_key("report_markdown")
+        || obj.contains_key("selected_id")
+}
+
+/// Robustly extracts a JSON object from an LLM reply, tolerating leading/trailing prose or
+/// bash code blocks containing braces (e.g., `awk '{print $1}'`) before the JSON block.
 fn extract_json_object(raw: &str) -> Option<serde_json::Value> {
     let trimmed = raw.trim();
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
@@ -1910,13 +2632,96 @@ fn extract_json_object(raw: &str) -> Option<serde_json::Value> {
             return Some(v);
         }
     }
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end > start {
-        serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]).ok()
-    } else {
-        None
+
+    // 1. Inspect fenced code blocks (preferring the last valid JSON object, especially with action keys)
+    let mut fence_candidates: Vec<serde_json::Value> = Vec::new();
+    let mut cursor = trimmed;
+    while let Some(open_idx) = cursor.find("```") {
+        let after_open = &cursor[open_idx + 3..];
+        let Some(nl_idx) = after_open.find('\n') else {
+            break;
+        };
+        let body_and_rest = &after_open[nl_idx + 1..];
+        let Some(close_idx) = body_and_rest.find("```") else {
+            break;
+        };
+        let block = body_and_rest[..close_idx].trim();
+        if block.starts_with('{') && block.ends_with('}') {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(block) {
+                if v.is_object() {
+                    fence_candidates.push(v);
+                }
+            }
+        }
+        cursor = &body_and_rest[close_idx + 3..];
     }
+    if let Some(best) = fence_candidates
+        .iter()
+        .rev()
+        .find(|v| is_preferred_scheduler_json(v))
+    {
+        return Some(best.clone());
+    }
+    if let Some(last) = fence_candidates.pop() {
+        return Some(last);
+    }
+
+    // 2. Scan quote-aware balanced `{ ... }` spans across the full text
+    let bytes = trimmed.as_bytes();
+    let mut span_candidates: Vec<serde_json::Value> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth: i32 = 0;
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut j = start;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                if let Ok(v) =
+                                    serde_json::from_str::<serde_json::Value>(&trimmed[start..=j])
+                                {
+                                    if v.is_object() {
+                                        span_candidates.push(v);
+                                        i = j;
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    if let Some(best) = span_candidates
+        .iter()
+        .rev()
+        .find(|v| is_preferred_scheduler_json(v))
+    {
+        return Some(best.clone());
+    }
+    span_candidates.pop()
 }
 
 // ============================================================================
@@ -1994,21 +2799,305 @@ fn format_rfc2047_subject(subject: &str) -> String {
     format!("=?UTF-8?B?{}?=", b64)
 }
 
-fn build_mime_message(from: &str, to_list: &[String], subject: &str, body: &str) -> String {
-    let date = Local::now().to_rfc2822();
-    let b64_body = base64::engine::general_purpose::STANDARD.encode(body.as_bytes());
-    let wrapped: Vec<&str> = b64_body
-        .as_bytes()
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_inline_md_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    while i < len {
+        // Inline code: `...`
+        if chars[i] == '`' {
+            if let Some(rel) = chars[i + 1..].iter().position(|&c| c == '`') {
+                let code: String = chars[i + 1..i + 1 + rel].iter().collect();
+                out.push_str("<code style=\"background:#eef2ff;color:#312e81;padding:1px 5px;border-radius:4px;font-family:Consolas,Menlo,monospace;font-size:12px;\">");
+                out.push_str(&escape_html(&code));
+                out.push_str("</code>");
+                i += rel + 2;
+                continue;
+            }
+        }
+        // Bold: **...**
+        if i + 1 < len && chars[i] == '*' && chars[i + 1] == '*' {
+            if let Some(rel) = (i + 2..len.saturating_sub(1))
+                .find(|&k| chars[k] == '*' && chars[k + 1] == '*')
+            {
+                let inner: String = chars[i + 2..rel].iter().collect();
+                out.push_str("<strong style=\"color:#0f172a;\">");
+                out.push_str(&render_inline_md_html(&inner));
+                out.push_str("</strong>");
+                i = rel + 2;
+                continue;
+            }
+        }
+        match chars[i] {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_md_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('-') {
+        return false;
+    }
+    trimmed
+        .trim_matches('|')
+        .split('|')
+        .all(|cell| {
+            let c = cell.trim();
+            !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')
+        })
+}
+
+fn split_md_table_cells(line: &str) -> Vec<String> {
+    line.trim()
+        .trim_matches('|')
+        .split('|')
+        .map(|s| s.trim().to_string())
+        .collect()
+}
+
+/// Converts Markdown patrol report content into an inline-styled HTML email body compatible
+/// with desktop/web mail clients (Outlook, Gmail, QQ Mail, 163 Mail, Apple Mail).
+pub fn markdown_to_email_html(body: &str, subject: &str) -> String {
+    let trimmed_lower = body.trim_start().to_ascii_lowercase();
+    if trimmed_lower.starts_with("<!doctype html") || trimmed_lower.starts_with("<html") {
+        return body.to_string();
+    }
+
+    let lines: Vec<&str> = body.lines().collect();
+    let mut html = String::with_capacity(body.len() + 1024);
+    let mut i = 0;
+    let mut in_ul = false;
+    let mut in_ol = false;
+
+    let close_lists = |buf: &mut String, ul: &mut bool, ol: &mut bool| {
+        if *ul {
+            buf.push_str("</ul>\n");
+            *ul = false;
+        }
+        if *ol {
+            buf.push_str("</ol>\n");
+            *ol = false;
+        }
+    };
+
+    while i < lines.len() {
+        let line = lines[i];
+        let t = line.trim();
+
+        // Fenced code block
+        if t.starts_with("```") {
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
+            let mut code_buf = String::new();
+            i += 1;
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                code_buf.push_str(lines[i]);
+                code_buf.push('\n');
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            html.push_str("<pre style=\"background:#0f172a;color:#e2e8f0;padding:12px 14px;border-radius:8px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:12px;line-height:1.5;margin:10px 0;\"><code>");
+            html.push_str(&escape_html(code_buf.trim_end_matches('\n')));
+            html.push_str("</code></pre>\n");
+            continue;
+        }
+
+        // Empty line
+        if t.is_empty() {
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
+            i += 1;
+            continue;
+        }
+
+        // Horizontal rule
+        if t == "---" || t == "***" || t == "___" {
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
+            html.push_str("<hr style=\"border:none;border-top:1px solid #e2e8f0;margin:16px 0;\"/>\n");
+            i += 1;
+            continue;
+        }
+
+        // Markdown table
+        if t.contains('|') && i + 1 < lines.len() && is_md_table_separator(lines[i + 1]) {
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
+            let headers = split_md_table_cells(line);
+            html.push_str("<div style=\"overflow-x:auto;margin:12px 0;\"><table style=\"width:100%;border-collapse:collapse;font-size:13px;\"><thead><tr>");
+            for h in headers {
+                html.push_str("<th style=\"text-align:left;padding:8px 10px;background:#f1f5f9;border:1px solid #cbd5e1;color:#1e293b;font-weight:600;\">");
+                html.push_str(&render_inline_md_html(&h));
+                html.push_str("</th>");
+            }
+            html.push_str("</tr></thead><tbody>");
+            i += 2;
+            let mut row_idx = 0usize;
+            while i < lines.len() && lines[i].trim().contains('|') && !lines[i].trim().is_empty() {
+                let bg = if row_idx % 2 == 1 { "#f8fafc" } else { "#ffffff" };
+                let cells = split_md_table_cells(lines[i]);
+                html.push_str(&format!("<tr style=\"background:{};\">", bg));
+                for c in cells {
+                    html.push_str("<td style=\"padding:7px 10px;border:1px solid #e2e8f0;color:#334155;vertical-align:top;\">");
+                    html.push_str(&render_inline_md_html(&c));
+                    html.push_str("</td>");
+                }
+                html.push_str("</tr>");
+                row_idx += 1;
+                i += 1;
+            }
+            html.push_str("</tbody></table></div>\n");
+            continue;
+        }
+
+        // Headings
+        if let Some(rest) = t.strip_prefix("#### ") {
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
+            html.push_str("<h4 style=\"margin:14px 0 6px;font-size:14px;color:#1e293b;\">");
+            html.push_str(&render_inline_md_html(rest));
+            html.push_str("</h4>\n");
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("### ") {
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
+            html.push_str("<h3 style=\"margin:16px 0 8px;font-size:15px;color:#1e293b;\">");
+            html.push_str(&render_inline_md_html(rest));
+            html.push_str("</h3>\n");
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("## ") {
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
+            html.push_str("<h2 style=\"margin:18px 0 8px;padding-bottom:4px;border-bottom:1px solid #e2e8f0;font-size:16px;color:#0f172a;\">");
+            html.push_str(&render_inline_md_html(rest));
+            html.push_str("</h2>\n");
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("# ") {
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
+            html.push_str("<h1 style=\"margin:0 0 12px;font-size:20px;color:#0f172a;\">");
+            html.push_str(&render_inline_md_html(rest));
+            html.push_str("</h1>\n");
+            i += 1;
+            continue;
+        }
+
+        // Blockquote
+        if let Some(rest) = t.strip_prefix("> ") {
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
+            html.push_str("<blockquote style=\"margin:8px 0;padding:8px 12px;border-left:3px solid #6366f1;background:#f8fafc;color:#475569;font-size:13px;\">");
+            html.push_str(&render_inline_md_html(rest));
+            html.push_str("</blockquote>\n");
+            i += 1;
+            continue;
+        }
+
+        // Unordered list
+        if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            if in_ol {
+                html.push_str("</ol>\n");
+                in_ol = false;
+            }
+            if !in_ul {
+                html.push_str("<ul style=\"margin:6px 0;padding-left:20px;color:#334155;\">\n");
+                in_ul = true;
+            }
+            html.push_str("<li style=\"margin:3px 0;line-height:1.6;\">");
+            html.push_str(&render_inline_md_html(rest));
+            html.push_str("</li>\n");
+            i += 1;
+            continue;
+        }
+
+        // Ordered list (e.g. `1. ...`)
+        if let Some(dot_pos) = t.find(". ") {
+            if dot_pos > 0 && t[..dot_pos].chars().all(|c| c.is_ascii_digit()) {
+                let rest = &t[dot_pos + 2..];
+                if in_ul {
+                    html.push_str("</ul>\n");
+                    in_ul = false;
+                }
+                if !in_ol {
+                    html.push_str("<ol style=\"margin:6px 0;padding-left:22px;color:#334155;\">\n");
+                    in_ol = true;
+                }
+                html.push_str("<li style=\"margin:3px 0;line-height:1.6;\">");
+                html.push_str(&render_inline_md_html(rest));
+                html.push_str("</li>\n");
+                i += 1;
+                continue;
+            }
+        }
+
+        // Regular paragraph
+        close_lists(&mut html, &mut in_ul, &mut in_ol);
+        html.push_str("<p style=\"margin:6px 0;line-height:1.65;color:#334155;\">");
+        html.push_str(&render_inline_md_html(line));
+        html.push_str("</p>\n");
+        i += 1;
+    }
+
+    close_lists(&mut html, &mut in_ul, &mut in_ol);
+
+    format!(
+        "<!DOCTYPE html><html lang=\"auto\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title></head><body style=\"margin:0;padding:24px 16px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC','Microsoft YaHei',sans-serif;font-size:14px;color:#1e293b;\"><div style=\"max-width:760px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;box-shadow:0 2px 8px rgba(15,23,42,0.06);\"><div style=\"padding:16px 24px;background:linear-gradient(90deg,#312e81,#0284c7);color:#ffffff;font-size:15px;font-weight:600;\">{}</div><div style=\"padding:20px 24px;\">{}</div><div style=\"padding:12px 24px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b;\">Sent by Atermio Scheduled Tasks</div></div></body></html>",
+        escape_html(subject),
+        escape_html(subject),
+        html
+    )
+}
+
+fn wrap_base64_76(input: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(input);
+    b64.as_bytes()
         .chunks(76)
         .filter_map(|c| std::str::from_utf8(c).ok())
-        .collect();
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
+fn build_mime_message(from: &str, to_list: &[String], subject: &str, body: &str) -> String {
+    let date = Local::now().to_rfc2822();
+    let boundary = format!("----=_Atermio_{}", uuid::Uuid::new_v4().simple());
+    let html_body = markdown_to_email_html(body, subject);
+    let plain_b64 = wrap_base64_76(body.as_bytes());
+    let html_b64 = wrap_base64_76(html_body.as_bytes());
     format!(
-        "From: <{}>\r\nTo: {}\r\nDate: {}\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n.\r\n",
+        "From: <{}>\r\nTo: {}\r\nDate: {}\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"{}\"\r\n\r\n--{}\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\r\n--{}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\r\n--{}--\r\n.\r\n",
         from,
         to_list.iter().map(|t| format!("<{}>", t)).collect::<Vec<_>>().join(", "),
         date,
         format_rfc2047_subject(subject),
-        wrapped.join("\r\n")
+        boundary,
+        boundary,
+        plain_b64,
+        boundary,
+        html_b64,
+        boundary
     )
 }
 
@@ -2356,7 +3445,13 @@ mod tests {
             schedule: ScheduledTaskSchedule::default(),
             missed_run_policy: "skip".to_string(),
             timeout_ms: 30_000,
+            execution_mode: "command".to_string(),
             command: "df -h".to_string(),
+            ai_prompt: None,
+            skill_id: None,
+            ai_risk_policy: "standard".to_string(),
+            ai_max_steps: 10,
+            mcp_server_ids: Vec::new(),
             precheck_command: None,
             risk_level: "safe".to_string(),
             allow_unattended_high_risk: false,
@@ -2397,11 +3492,46 @@ mod tests {
             "Healthy",
             "",
             "",
+            "en-US",
         );
         assert!(rendered.contains("Daily Disk Check (success)"));
         assert!(rendered.contains("10.0.2.200"));
         assert!(rendered.contains("Disk: /dev/sda1 50G 42G 8G 84% /"));
         assert!(rendered.contains("AI: Healthy"));
+        assert!(rendered.contains("| Session | Host | Exit Code | Duration | Error |"));
+
+        let rendered_zh = render_report_template(
+            &builtin_report_templates_for_lang("zh-CN")[0].content,
+            &task,
+            "run-002",
+            "manual",
+            "success",
+            1700000000000,
+            210,
+            &hosts,
+            "/dev/sda1 50G 42G 8G 84% /",
+            "系统健康",
+            "",
+            "",
+            "zh-CN",
+        );
+        assert!(rendered_zh.contains("智能巡检报告"));
+        assert!(rendered_zh.contains("| 会话 | 主机 | 退出码 | 耗时 | 错误 |"));
+    }
+
+    #[test]
+    fn test_extract_json_object_handles_preceding_bash_awk_braces() {
+        let reply = r#"```bash
+echo '=== ACCOUNTS ==='; awk -F: '($7 !~ /(nologin|false)/){print $1}' /etc/passwd
+```
+
+```json
+{"done": false, "next_command": "ss -tulnp", "reason": "检查监听端口", "finding_status": "ok"}
+```"#;
+        let obj = extract_json_object(reply).expect("should extract json block despite awk braces");
+        assert_eq!(obj["done"], false);
+        assert_eq!(obj["next_command"], "ss -tulnp");
+        assert_eq!(obj["reason"], "检查监听端口");
     }
 
     #[tokio::test]
@@ -2462,5 +3592,59 @@ mod tests {
         let body = server.await.unwrap();
         assert!(body.contains("Subject: =?UTF-8?B?"));
         assert!(body.contains("To: <admin@example.com>"));
+        assert!(body.contains("Content-Type: multipart/alternative;"));
+        assert!(body.contains("Content-Type: text/html; charset=UTF-8"));
+    }
+
+    #[test]
+    fn test_markdown_to_email_html_renders_tables_code_and_escapes_html() {
+        let md = "# 巡检报告\n\n- **状态**: `warning`\n\n| 主机 | 退出码 |\n| :--- | :---: |\n| prod <1> | `0` |\n\n```bash\necho hi\n```";
+        let html = markdown_to_email_html(md, "[Atermio] Patrol");
+        assert!(html.contains("<!DOCTYPE html>"));
+        assert!(html.contains("<table"));
+        assert!(html.contains("prod &lt;1&gt;"));
+        assert!(html.contains("<pre"));
+        assert!(html.contains("echo hi"));
+    }
+
+    #[test]
+    fn test_command_allowlist_and_three_tier_ai_policy() {
+        let global = vec![
+            "systemctl reboot".to_string(),
+            "find /var/log/nginx -name *.log -mtime +7 -delete".to_string(),
+            "rm -f /var/log/app/*.log".to_string(),
+            "*".to_string(), // bare wildcard must be ignored
+        ];
+        assert!(matches_command_allowlist("  systemctl   reboot ", &global));
+        assert!(matches_command_allowlist("rm -f /var/log/app/access.log", &global));
+        assert!(!matches_command_allowlist("rm -rf /", &global));
+
+        // Standard policy: Safe & Warning allowed, Critical blocked unless allowlisted
+        assert_eq!(
+            is_ai_command_permitted("df -h", &crate::ai::RiskLevel::Safe, "standard", &global, &[]),
+            (true, false)
+        );
+        assert_eq!(
+            is_ai_command_permitted("truncate -s 0 /var/log/app.log", &crate::ai::RiskLevel::Warning, "standard", &global, &[]),
+            (true, false)
+        );
+        assert_eq!(
+            is_ai_command_permitted("rm -rf /", &crate::ai::RiskLevel::Critical, "standard", &global, &[]),
+            (false, false)
+        );
+        assert_eq!(
+            is_ai_command_permitted("systemctl reboot", &crate::ai::RiskLevel::Critical, "standard", &global, &[]),
+            (true, true)
+        );
+
+        // Safe policy: Warning blocked unless allowlisted
+        assert_eq!(
+            is_ai_command_permitted("truncate -s 0 /var/log/app.log", &crate::ai::RiskLevel::Warning, "safe", &global, &[]),
+            (false, false)
+        );
+        assert_eq!(
+            is_ai_command_permitted("rm -f /var/log/app/error.log", &crate::ai::RiskLevel::Warning, "safe", &global, &[]),
+            (true, true)
+        );
     }
 }

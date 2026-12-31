@@ -57,7 +57,42 @@ struct PersistentStdioClient {
     child: Child,
     stdin: ChildStdin,
     rx: mpsc::Receiver<serde_json::Value>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
     next_id: u64,
+}
+
+fn format_stderr_tail(stderr_tail: &Arc<Mutex<VecDeque<String>>>) -> String {
+    let guard = stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_empty() {
+        return String::new();
+    }
+    let joined: String = guard.iter().cloned().collect::<Vec<_>>().join("\n");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let max_chars = 1600;
+    if trimmed.chars().count() > max_chars {
+        let tail: String = trimmed
+            .chars()
+            .rev()
+            .take(max_chars)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        format!("\n[stderr] ...{}", tail)
+    } else {
+        format!("\n[stderr] {}", trimmed)
+    }
+}
+
+fn append_stderr_line(stderr_tail: &Arc<Mutex<VecDeque<String>>>, line: String) {
+    let mut guard = stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 30 {
+        guard.pop_front();
+    }
+    guard.push_back(line);
 }
 
 impl Drop for PersistentStdioClient {
@@ -147,7 +182,7 @@ fn spawn_stdio_mcp_client(server: &McpServerConfig) -> Result<PersistentStdioCli
 
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
@@ -161,6 +196,21 @@ fn spawn_stdio_mcp_client(server: &McpServerConfig) -> Result<PersistentStdioCli
         .stdout
         .take()
         .ok_or_else(|| "Failed opening MCP stdout".to_string())?;
+    let stderr = child.stderr.take();
+
+    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
+    if let Some(err_stream) = stderr {
+        let tail_ref = Arc::clone(&stderr_tail);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(err_stream);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    append_stderr_line(&tail_ref, trimmed.chars().take(400).collect());
+                }
+            }
+        });
+    }
 
     let (tx, rx) = mpsc::channel::<serde_json::Value>();
     std::thread::spawn(move || {
@@ -180,30 +230,63 @@ fn spawn_stdio_mcp_client(server: &McpServerConfig) -> Result<PersistentStdioCli
 
     let (init_req, initialized_notif) = init_handshake_messages();
     let init_line = serde_json::to_string(&init_req).unwrap_or_default();
-    writeln!(stdin, "{}", init_line)
-        .and_then(|_| stdin.flush())
-        .map_err(|e| format!("Failed writing initialize to MCP server '{}': {}", server.name, e))?;
+    if let Err(e) = writeln!(stdin, "{}", init_line).and_then(|_| stdin.flush()) {
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = child.kill();
+        let _ = child.wait();
+        let err_tail = format_stderr_tail(&stderr_tail);
+        return Err(format!(
+            "Failed writing initialize to MCP server '{}': {}{}",
+            server.name, e, err_tail
+        ));
+    }
 
-    let deadline = std::time::Instant::now() + Duration::from_millis(8000);
+    // Allow up to 30 seconds for first-time npx / uvx cold package downloads
+    let deadline = std::time::Instant::now() + Duration::from_millis(30_000);
     let mut initialized = false;
+    let mut disconnected = false;
     while std::time::Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(std::time::Instant::now());
-        match rx.recv_timeout(rem.max(Duration::from_millis(50))) {
+        match rx.recv_timeout(rem.min(Duration::from_millis(250))) {
             Ok(msg) if msg.get("id").and_then(|v| v.as_u64()) == Some(1) => {
                 initialized = true;
                 break;
             }
             Ok(_) => continue,
-            Err(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if child.try_wait().ok().flatten().is_some() {
+                    disconnected = true;
+                    break;
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                disconnected = true;
+                break;
+            }
         }
     }
 
     if !initialized {
+        std::thread::sleep(Duration::from_millis(120));
+        let exit_info = child
+            .try_wait()
+            .ok()
+            .flatten()
+            .map(|s| format!(" (exit: {})", s))
+            .unwrap_or_default();
         let _ = child.kill();
         let _ = child.wait();
+        let err_tail = format_stderr_tail(&stderr_tail);
+        if disconnected {
+            return Err(format!(
+                "MCP server '{}' exited before initialize handshake completed{}{}",
+                server.name, exit_info, err_tail
+            ));
+        }
         return Err(format!(
-            "MCP server '{}' timed out waiting for initialize handshake",
-            server.name
+            "MCP server '{}' timed out waiting for initialize handshake (30s){}{}",
+            server.name, exit_info, err_tail
         ));
     }
 
@@ -214,6 +297,7 @@ fn spawn_stdio_mcp_client(server: &McpServerConfig) -> Result<PersistentStdioCli
         child,
         stdin,
         rx,
+        stderr_tail,
         next_id: 2,
     })
 }
@@ -243,8 +327,12 @@ fn call_pooled_stdio_mcp(
 
         let call_result = {
             let mut proc = client_arc.lock().unwrap_or_else(|e| e.into_inner());
-            if proc.child.try_wait().ok().flatten().is_some() {
-                Err("MCP stdio child process exited".to_string())
+            if let Some(status) = proc.child.try_wait().ok().flatten() {
+                let err_tail = format_stderr_tail(&proc.stderr_tail);
+                Err(format!(
+                    "MCP stdio child process exited ({}){}",
+                    status, err_tail
+                ))
             } else {
                 let req_id = proc.next_id;
                 proc.next_id += 1;
@@ -257,24 +345,51 @@ fn call_pooled_stdio_mcp(
                 });
                 let serialized = serde_json::to_string(&req).unwrap_or_default();
                 if let Err(e) = writeln!(proc.stdin, "{}", serialized).and_then(|_| proc.stdin.flush()) {
-                    Err(format!("Failed writing to MCP server '{}': {}", server.name, e))
+                    let err_tail = format_stderr_tail(&proc.stderr_tail);
+                    Err(format!(
+                        "Failed writing to MCP server '{}': {}{}",
+                        server.name, e, err_tail
+                    ))
                 } else {
                     let deadline =
                         std::time::Instant::now() + Duration::from_millis(timeout_ms.max(2000));
                     let mut found: Option<serde_json::Value> = None;
+                    let mut disconnected = false;
                     while std::time::Instant::now() < deadline {
                         let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                        match proc.rx.recv_timeout(rem.max(Duration::from_millis(50))) {
+                        match proc.rx.recv_timeout(rem.min(Duration::from_millis(250))) {
                             Ok(msg) if msg.get("id").and_then(|v| v.as_u64()) == Some(req_id) => {
                                 found = Some(msg);
                                 break;
                             }
                             Ok(_) => continue,
-                            Err(_) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if proc.child.try_wait().ok().flatten().is_some() {
+                                    disconnected = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
                         }
                     }
                     found.ok_or_else(|| {
-                        format!("MCP server '{}' timed out ({} ms)", server.name, timeout_ms)
+                        std::thread::sleep(Duration::from_millis(80));
+                        let err_tail = format_stderr_tail(&proc.stderr_tail);
+                        if disconnected {
+                            format!(
+                                "MCP server '{}' exited unexpectedly during '{}'{}",
+                                server.name, method, err_tail
+                            )
+                        } else {
+                            format!(
+                                "MCP server '{}' timed out ({} ms){}",
+                                server.name, timeout_ms, err_tail
+                            )
+                        }
                     })
                 }
             }
@@ -297,12 +412,14 @@ fn call_pooled_stdio_mcp(
     Err(format!("MCP stdio call to '{}' failed", server.name))
 }
 
-/// Executes a JSON-RPC 2.0 request against an HTTP Streamable MCP endpoint.
+/// Executes a JSON-RPC 2.0 request against an HTTP Streamable MCP endpoint,
+/// returning the parsed JSON response and any `Mcp-Session-Id` header issued by the server.
 async fn run_http_mcp_request(
     server: &McpServerConfig,
     payload: serde_json::Value,
     timeout_ms: u64,
-) -> Result<serde_json::Value, String> {
+    session_id: Option<&str>,
+) -> Result<(serde_json::Value, Option<String>), String> {
     let url = server
         .url
         .as_deref()
@@ -320,6 +437,12 @@ async fn run_http_mcp_request(
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream");
 
+    if let Some(sid) = session_id {
+        if !sid.trim().is_empty() {
+            req = req.header("Mcp-Session-Id", sid.trim());
+        }
+    }
+
     for (k, v) in &server.headers {
         if !k.trim().is_empty() {
             req = req.header(k.trim(), v.trim());
@@ -333,36 +456,61 @@ async fn run_http_mcp_request(
         .map_err(|e| format!("MCP HTTP request to {} failed: {}", url, e))?;
 
     let status = resp.status();
+    let returned_session_id = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
     let body = resp
         .text()
         .await
         .map_err(|e| format!("Failed reading MCP HTTP response: {}", e))?;
 
     if !status.is_success() {
-        return Err(format!("MCP HTTP {} returned {}: {}", url, status, body));
+        let snippet: String = body.trim().chars().take(400).collect();
+        return Err(format!("MCP HTTP {} returned {}: {}", url, status, snippet));
     }
 
     if status == reqwest::StatusCode::ACCEPTED || body.trim().is_empty() {
-        return Ok(serde_json::json!({ "jsonrpc": "2.0", "result": {} }));
+        return Ok((
+            serde_json::json!({ "jsonrpc": "2.0", "result": {} }),
+            returned_session_id,
+        ));
     }
 
     // Handle both application/json and SSE `data: {...}` responses per MCP Streamable HTTP spec
     let trimmed = body.trim();
     if trimmed.starts_with('{') {
-        return serde_json::from_str(trimmed)
-            .map_err(|e| format!("Invalid MCP JSON response: {}", e));
+        let parsed = serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid MCP JSON response: {}", e))?;
+        return Ok((parsed, returned_session_id));
     }
     for line in trimmed.lines().rev() {
         if let Some(data) = line.trim().strip_prefix("data:") {
             let d = data.trim();
             if d.starts_with('{') {
                 if let Ok(j) = serde_json::from_str::<serde_json::Value>(d) {
-                    return Ok(j);
+                    return Ok((j, returned_session_id));
                 }
             }
         }
     }
-    Err(format!("Unrecognized MCP response payload from {}", url))
+    let snippet: String = trimmed.chars().take(240).collect();
+    Err(format!(
+        "Unrecognized MCP response payload from {}: {}",
+        url, snippet
+    ))
+}
+
+async fn init_http_mcp_session(server: &McpServerConfig) -> Result<Option<String>, String> {
+    let (init_req, initialized_notif) = init_handshake_messages();
+    let (init_resp, session_id) = run_http_mcp_request(server, init_req, 8000, None).await?;
+    if let Some(err_obj) = init_resp.get("error") {
+        return Err(format!("MCP initialize error: {}", err_obj));
+    }
+    // Best-effort initialized notification per Streamable HTTP spec
+    let _ = run_http_mcp_request(server, initialized_notif, 4000, session_id.as_deref()).await;
+    Ok(session_id)
 }
 
 fn init_handshake_messages() -> (serde_json::Value, serde_json::Value) {
@@ -375,7 +523,7 @@ fn init_handshake_messages() -> (serde_json::Value, serde_json::Value) {
             "capabilities": {},
             "clientInfo": {
                 "name": "Atermio",
-                "version": "0.1.0"
+                "version": env!("CARGO_PKG_VERSION")
             }
         }
     });
@@ -389,19 +537,20 @@ fn init_handshake_messages() -> (serde_json::Value, serde_json::Value) {
 /// Discovers tools exposed by a single MCP server (`tools/list`).
 pub async fn discover_server_tools(server: &McpServerConfig) -> Result<Vec<McpToolInfo>, String> {
     let resp_json = if server.transport == "http" {
-        let (init_req, _) = init_handshake_messages();
-        let _ = run_http_mcp_request(server, init_req, 5000).await;
+        let session_id = init_http_mcp_session(server).await?;
         let list_req = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/list",
             "params": {}
         });
-        run_http_mcp_request(server, list_req, 8000).await?
+        let (resp, _) =
+            run_http_mcp_request(server, list_req, 10_000, session_id.as_deref()).await?;
+        resp
     } else {
         let srv_clone = server.clone();
         tokio::task::spawn_blocking(move || {
-            call_pooled_stdio_mcp(&srv_clone, "tools/list", serde_json::json!({}), 10_000)
+            call_pooled_stdio_mcp(&srv_clone, "tools/list", serde_json::json!({}), 12_000)
         })
         .await
         .map_err(|e| format!("MCP discovery join error: {}", e))??
@@ -453,15 +602,16 @@ pub async fn invoke_server_tool(
     });
 
     let resp_json = if server.transport == "http" {
-        let (init_req, _) = init_handshake_messages();
-        let _ = run_http_mcp_request(server, init_req, 5000).await;
+        let session_id = init_http_mcp_session(server).await?;
         let call_req = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
             "params": params
         });
-        run_http_mcp_request(server, call_req, 15_000).await?
+        let (resp, _) =
+            run_http_mcp_request(server, call_req, 15_000, session_id.as_deref()).await?;
+        resp
     } else {
         let srv_clone = server.clone();
         tokio::task::spawn_blocking(move || {
@@ -3021,8 +3171,9 @@ async fn execute_inbound_mcp_tool(
                 .as_deref()
                 .unwrap_or("manual")
                 .to_string();
-            let needs_approval =
-                should_require_mcp_approval(&approval_mode, &risk_level, mcp_skip_approval);
+            let allowlisted = crate::ai::AiEngine::matches_global_command_allowlist(&command);
+            let needs_approval = !allowlisted
+                && should_require_mcp_approval(&approval_mode, &risk_level, mcp_skip_approval);
 
             let req_id = format!("mcp-int-{}", uuid::Uuid::new_v4());
             let approval_state = if needs_approval {
@@ -3330,8 +3481,9 @@ async fn execute_inbound_mcp_tool(
                 .as_deref()
                 .unwrap_or("manual")
                 .to_string();
-            let needs_approval =
-                should_require_mcp_approval(&approval_mode, &risk_level, mcp_skip_approval);
+            let allowlisted = crate::ai::AiEngine::matches_global_command_allowlist(&command);
+            let needs_approval = !allowlisted
+                && should_require_mcp_approval(&approval_mode, &risk_level, mcp_skip_approval);
 
             let op_id = match begin_tracked_mcp_operation(
                 mgr,

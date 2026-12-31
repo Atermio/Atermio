@@ -1,7 +1,7 @@
 import { useState, useCallback, useMemo, useRef, useEffect, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
-import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, ExternalLaunchRequest, ScheduledNotificationEvent, ScheduledRunRecord } from './types';
+import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, ExternalLaunchRequest, ScheduledNotificationEvent, ScheduledRunRecord, HubDeployRecipe, HubSkillItem } from './types';
 import { useTauriEvent } from './hooks/useTauriEvent';
 import { Sidebar } from './components/Sidebar';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -166,9 +166,13 @@ import {
   getEmailNotifyConfig,
   getReportTemplates,
   getScheduledTasks,
+  getSchedulerGlobalAllowlist,
   saveScheduledTasks,
   SCHEDULER_UPDATED_EVENT,
 } from './utils/scheduledTasks';
+import { getSavedAiSkills } from './utils/aiSkills';
+import { BUILTIN_HUB_SKILLS } from './data/builtinHubCatalog';
+import { getHubCustomSkills } from './utils/hubStorage';
 import {
   DEFAULT_LOCAL_SAVED_SESSION_ID,
   getSavedGroups,
@@ -199,7 +203,7 @@ import { AI_CONFIG_UPDATED_EVENT } from './utils/preferencesSync';
 import { useStorageMirrors } from './hooks/useStorageMirrors';
 import { useBackgroundSyncs } from './hooks/useBackgroundSyncs';
 import { usePinnedSnippetShortcuts } from './hooks/usePinnedSnippetShortcuts';
-import { getInboundMcpConfig, getApprovalMode, getKbConfig } from './utils/aiEcosystem';
+import { getInboundMcpConfig, getApprovalMode, getKbConfig, getSavedMcpServers } from './utils/aiEcosystem';
 import { isAutoLogEnabled, appendSessionLog } from './utils/logging';
 import { upsertProviderProfile, resolveProviderId } from './utils/aiProviders';
 import { isPrivacyMaskingEnabled } from './utils/privacyMasker';
@@ -375,6 +379,8 @@ export function App() {
   const [isToolboxOpen, setIsToolboxOpen] = useState(false);
   const [isScheduledTasksOpen, setIsScheduledTasksOpen] = useState(false);
   const [scheduledTasksFocusId, setScheduledTasksFocusId] = useState<string | null>(null);
+  const [scheduledTasksInitialSkill, setScheduledTasksInitialSkill] = useState<HubSkillItem | null>(null);
+  const [scheduledTasksInitialRecipe, setScheduledTasksInitialRecipe] = useState<HubDeployRecipe | null>(null);
   const [scheduledNotifToast, setScheduledNotifToast] = useState<ScheduledNotificationEvent | null>(null);
   const [toolboxActiveCount, setToolboxActiveCount] = useState(0);
   const [isTotpVaultOpen, setIsTotpVaultOpen] = useState(false);
@@ -1520,6 +1526,24 @@ export function App() {
         x11_forwarding: Boolean(s.x11Forwarding),
         device_type: s.deviceType || null,
       }));
+      const hubOverrides = getHubCustomSkills();
+      const skillMap = new Map<string, { id: string; name: string; instructions: string }>();
+      for (const s of getSavedAiSkills()) {
+        skillMap.set(s.id, { id: s.id, name: s.name, instructions: s.instructions });
+      }
+      for (const h of BUILTIN_HUB_SKILLS) {
+        const eff = hubOverrides[h.id] ? { ...h, ...hubOverrides[h.id] } : h;
+        if (!skillMap.has(h.id) || hubOverrides[h.id]) {
+          skillMap.set(h.id, { id: eff.id, name: eff.name, instructions: eff.instructions });
+        }
+      }
+      for (const [id, custom] of Object.entries(hubOverrides)) {
+        if (!skillMap.has(id)) {
+          skillMap.set(id, { id: custom.id, name: custom.name, instructions: custom.instructions });
+        }
+      }
+      const allowlistRules = getSchedulerGlobalAllowlist();
+      invoke('sync_global_command_allowlist', { rules: allowlistRules }).catch(ignoreNonFatal('App'));
       invoke('sync_scheduler_state', {
         payload: {
           tasks: getScheduledTasks(),
@@ -1532,6 +1556,10 @@ export function App() {
             model: aiConfig.model || '',
             provider: aiConfig.providerId || '',
           },
+          globalAllowlist: allowlistRules,
+          approvalMode: getApprovalMode(),
+          skills: Array.from(skillMap.values()),
+          mcpServers: getSavedMcpServers().filter((m) => m.enabled),
           privacyMasking: isPrivacyMaskingEnabled(),
           language: lang,
         },
@@ -1540,12 +1568,14 @@ export function App() {
 
     const timer = setTimeout(syncScheduler, 350);
     window.addEventListener(SCHEDULER_UPDATED_EVENT, syncScheduler);
+    window.addEventListener('atermio_hub_updated', syncScheduler);
     window.addEventListener('atermio_ai_config_updated', syncScheduler);
     window.addEventListener('atermio_backup_imported', syncScheduler);
     window.addEventListener('atermio_vault_hydrated', syncScheduler);
     return () => {
       clearTimeout(timer);
       window.removeEventListener(SCHEDULER_UPDATED_EVENT, syncScheduler);
+      window.removeEventListener('atermio_hub_updated', syncScheduler);
       window.removeEventListener('atermio_ai_config_updated', syncScheduler);
       window.removeEventListener('atermio_backup_imported', syncScheduler);
       window.removeEventListener('atermio_vault_hydrated', syncScheduler);
@@ -4747,6 +4777,15 @@ export function App() {
         onClose={() => setIsScheduledTasksOpen(false)}
         savedSessions={savedSessions}
         initialTaskId={scheduledTasksFocusId}
+        initialSkill={scheduledTasksInitialSkill}
+        onConsumedInitialSkill={() => setScheduledTasksInitialSkill(null)}
+        initialRecipe={scheduledTasksInitialRecipe}
+        onConsumedInitialRecipe={() => setScheduledTasksInitialRecipe(null)}
+        onOpenGlobalSafetySettings={() => {
+          setIsScheduledTasksOpen(false);
+          setSettingsInitialTab('ai_features');
+          setIsSettingsOpen(true);
+        }}
       />
       </ErrorBoundary>
       )}
@@ -4838,6 +4877,18 @@ export function App() {
               detail: { command: `${slashCmd} `, targetSessionId: activeSessionId },
             })
           );
+        }}
+        onScheduleSkill={(skill) => {
+          setScheduledTasksFocusId(null);
+          setScheduledTasksInitialRecipe(null);
+          setScheduledTasksInitialSkill(skill);
+          setIsScheduledTasksOpen(true);
+        }}
+        onScheduleRecipe={(recipe) => {
+          setScheduledTasksFocusId(null);
+          setScheduledTasksInitialSkill(null);
+          setScheduledTasksInitialRecipe(recipe);
+          setIsScheduledTasksOpen(true);
         }}
       />
       </ErrorBoundary>

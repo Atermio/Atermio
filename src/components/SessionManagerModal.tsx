@@ -825,12 +825,7 @@ export const SessionManagerModal: React.FC<SessionManagerModalProps> = ({
   const protocolOrder: SessionType[] = ['ssh', 'telnet', 'serial', 'rdp', 'vnc', 'spice', 'x11', 'local'];
 
   return (
-    <div
-      className={`fixed inset-0 ${Z_LAYER.OVERLAY} bg-black/70 backdrop-blur-md flex items-center justify-center p-3 sm:p-5 animate-in fade-in duration-150`}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
+    <div className={`fixed inset-0 ${Z_LAYER.OVERLAY} bg-black/70 backdrop-blur-md flex items-center justify-center p-3 sm:p-5 animate-in fade-in duration-150`}>
       <div
         className={`w-full max-w-[1440px] h-[90vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden ${
           isLight

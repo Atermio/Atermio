@@ -145,6 +145,9 @@ export interface AiSkill {
   scope: 'all' | 'linux' | 'windows' | 'network';
   enabled: boolean;
   builtIn?: boolean;
+  defaultCommands?: string;
+  recommendedCron?: string;
+  executionModeHint?: 'ai_prompt' | 'command';
 }
 
 export interface AgentToolStepSummary {
@@ -1012,6 +1015,9 @@ export interface HubSkillItem {
   version: string;
   tags: string[];
   instructions: string;
+  defaultCommands?: string;
+  recommendedCron?: string;
+  executionModeHint?: 'ai_prompt' | 'command';
 }
 
 export interface HubMcpEnvField {
@@ -1038,6 +1044,8 @@ export interface HubMcpItem {
   command?: string;
   args: string[];
   url?: string;
+  headers?: Record<string, string>;
+  verifiedStatus?: 'verified' | 'template';
   envFields: HubMcpEnvField[];
   permissions: string[];
   tags: string[];
@@ -1147,7 +1155,15 @@ export interface ScheduledTask {
   schedule: ScheduledTaskSchedule;
   missedRunPolicy: 'skip' | 'catch_up_once';
   timeoutMs: number;
+  executionMode?: 'command' | 'ai_prompt';
   command: string;
+  aiPrompt?: string | null;
+  skillId?: string | null;
+  aiRiskPolicy?: 'follow_global' | 'safe' | 'standard';
+  /** Max autonomous AI steps per host (0 = unlimited, soft ceiling 50) */
+  aiMaxSteps?: number;
+  /** Optional IDs of enabled outbound MCP servers this AI prompt task may invoke */
+  mcpServerIds?: string[];
   precheckCommand?: string | null;
   riskLevel: RiskLevel;
   allowUnattendedHighRisk: boolean;

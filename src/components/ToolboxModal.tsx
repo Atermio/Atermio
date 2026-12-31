@@ -997,10 +997,7 @@ export const ToolboxModal: React.FC<ToolboxModalProps> = ({
   const syslogIp = effectiveDisplayIp(syslogBindIp);
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4 animate-in fade-in"
-      onClick={onClose}
-    >
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4 animate-in fade-in">
       <div
         onClick={(e) => e.stopPropagation()}
         className={`w-[1040px] max-w-[96vw] h-[720px] max-h-[90vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden ${

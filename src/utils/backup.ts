@@ -9,7 +9,11 @@ import {
   TotpEntryPortable,
   ManagedSshKeyPortable,
   JumpServerConfig,
+  HubDeployRecipe,
+  HubKbPack,
+  HubMcpItem,
   HubRegistrySource,
+  HubSkillItem,
   ScheduledTask,
   ReportTemplate,
   EmailNotifyConfig,
@@ -27,14 +31,27 @@ import { getSavedSessions, saveAllSessions, getSavedGroups, saveGroups } from '.
 import { getSavedAiSkills, saveAiSkills } from './aiSkills';
 import { getKbConfig, saveKbConfig, getSavedMcpServers, saveMcpServers } from './aiEcosystem';
 import { getSavedJumpServers, saveJumpServers } from './bastionStorage';
-import { getHubSources, saveHubSources } from './hubStorage';
+import {
+  getHubCustomKbs,
+  getHubCustomMcps,
+  getHubCustomRecipes,
+  getHubCustomSkills,
+  getHubSources,
+  saveHubCustomKbs,
+  saveHubCustomMcps,
+  saveHubCustomRecipes,
+  saveHubCustomSkills,
+  saveHubSources,
+} from './hubStorage';
 import {
   getEmailNotifyConfig,
   getReportTemplates,
   getScheduledTasks,
+  getSchedulerGlobalAllowlist,
   saveCustomReportTemplates,
   saveEmailNotifyConfig,
   saveScheduledTasks,
+  saveSchedulerGlobalAllowlist,
 } from './scheduledTasks';
 import {
   exportManagedSshKeysPortable,
@@ -54,9 +71,14 @@ export interface BackupData {
   managedKeys?: ManagedSshKeyPortable[];
   bastionProviders?: JumpServerConfig[];
   hubSources?: HubRegistrySource[];
+  hubSkillOverrides?: Record<string, HubSkillItem>;
+  hubMcpOverrides?: Record<string, HubMcpItem>;
+  hubRecipeOverrides?: Record<string, HubDeployRecipe>;
+  hubKbOverrides?: Record<string, HubKbPack>;
   scheduledTasks?: ScheduledTask[];
   reportTemplates?: ReportTemplate[];
   emailNotifyConfig?: EmailNotifyConfig;
+  schedulerGlobalAllowlist?: string[];
   preferences?: PortablePreferences;
   aiConfig?: AiConfig;
   aiProviderProfiles?: Record<string, AiProviderProfile>;
@@ -157,7 +179,12 @@ export function collectCurrentBackupData(includeSecrets = false): BackupData {
   const scheduledTasks = getScheduledTasks();
   const customTemplates = getReportTemplates().filter((tp) => !tp.builtin);
   const emailNotifyConfig = getEmailNotifyConfig(includeSecrets);
+  const schedulerGlobalAllowlist = getSchedulerGlobalAllowlist();
   const hasEmailCfg = Boolean(emailNotifyConfig.smtpHost || emailNotifyConfig.enabled);
+  const hubSkillOverrides = getHubCustomSkills();
+  const hubMcpOverrides = getHubCustomMcps();
+  const hubRecipeOverrides = getHubCustomRecipes();
+  const hubKbOverrides = getHubCustomKbs();
   return {
     sessions,
     groups,
@@ -167,9 +194,15 @@ export function collectCurrentBackupData(includeSecrets = false): BackupData {
     mcpServers,
     bastionProviders: getSavedJumpServers(),
     hubSources: getHubSources(),
+    hubSkillOverrides: Object.keys(hubSkillOverrides).length > 0 ? hubSkillOverrides : undefined,
+    hubMcpOverrides: Object.keys(hubMcpOverrides).length > 0 ? hubMcpOverrides : undefined,
+    hubRecipeOverrides: Object.keys(hubRecipeOverrides).length > 0 ? hubRecipeOverrides : undefined,
+    hubKbOverrides: Object.keys(hubKbOverrides).length > 0 ? hubKbOverrides : undefined,
     scheduledTasks: scheduledTasks.length > 0 ? scheduledTasks : undefined,
     reportTemplates: customTemplates.length > 0 ? customTemplates : undefined,
     emailNotifyConfig: hasEmailCfg ? emailNotifyConfig : undefined,
+    schedulerGlobalAllowlist:
+      schedulerGlobalAllowlist.length > 0 ? schedulerGlobalAllowlist : undefined,
     preferences: collectPortablePreferences(),
     aiConfig,
     aiProviderProfiles,
@@ -205,10 +238,28 @@ function sanitizeBackupForPlaintext(data: BackupData): BackupData {
         ])
       )
     : undefined;
+  const scrubSecretMap = (m?: Record<string, string>) =>
+    m
+      ? Object.fromEntries(
+          Object.entries(m).map(([k, v]) => [
+            k,
+            /auth|token|secret|key|pass/i.test(k) ? '' : v,
+          ])
+        )
+      : undefined;
+  const sanitizedHubMcps = data.hubMcpOverrides
+    ? Object.fromEntries(
+        Object.entries(data.hubMcpOverrides).map(([id, item]) => [
+          id,
+          { ...item, headers: scrubSecretMap(item.headers) },
+        ])
+      )
+    : undefined;
   return {
     ...data,
     totpEntries: undefined,
     managedKeys: undefined,
+    hubMcpOverrides: sanitizedHubMcps,
     emailNotifyConfig: data.emailNotifyConfig
       ? { ...data.emailNotifyConfig, password: '' }
       : undefined,
@@ -515,6 +566,34 @@ export function applyBackupData(
       saveHubSources(Array.from(hMap.values()));
     }
   }
+  if (backup.hubSkillOverrides && typeof backup.hubSkillOverrides === 'object') {
+    saveHubCustomSkills(
+      mode === 'overwrite'
+        ? backup.hubSkillOverrides
+        : { ...getHubCustomSkills(), ...backup.hubSkillOverrides }
+    );
+  }
+  if (backup.hubMcpOverrides && typeof backup.hubMcpOverrides === 'object') {
+    saveHubCustomMcps(
+      mode === 'overwrite'
+        ? backup.hubMcpOverrides
+        : { ...getHubCustomMcps(), ...backup.hubMcpOverrides }
+    );
+  }
+  if (backup.hubRecipeOverrides && typeof backup.hubRecipeOverrides === 'object') {
+    saveHubCustomRecipes(
+      mode === 'overwrite'
+        ? backup.hubRecipeOverrides
+        : { ...getHubCustomRecipes(), ...backup.hubRecipeOverrides }
+    );
+  }
+  if (backup.hubKbOverrides && typeof backup.hubKbOverrides === 'object') {
+    saveHubCustomKbs(
+      mode === 'overwrite'
+        ? backup.hubKbOverrides
+        : { ...getHubCustomKbs(), ...backup.hubKbOverrides }
+    );
+  }
   if (Array.isArray(backup.scheduledTasks) && backup.scheduledTasks.length > 0) {
     if (mode === 'overwrite') {
       saveScheduledTasks(backup.scheduledTasks);
@@ -548,6 +627,16 @@ export function applyBackupData(
         ? backup.emailNotifyConfig.password
         : curEmail.password,
     });
+  }
+  if (Array.isArray(backup.schedulerGlobalAllowlist) && backup.schedulerGlobalAllowlist.length > 0) {
+    if (mode === 'overwrite') {
+      saveSchedulerGlobalAllowlist(backup.schedulerGlobalAllowlist);
+    } else {
+      saveSchedulerGlobalAllowlist([
+        ...getSchedulerGlobalAllowlist(),
+        ...backup.schedulerGlobalAllowlist,
+      ]);
+    }
   }
   // Re-encrypt Vault-protected TOTP & Managed SSH Keys into this device's local Vault
   if (Array.isArray(backup.totpEntries) && backup.totpEntries.length > 0) {
