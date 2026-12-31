@@ -339,7 +339,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   } | null>(null);
   const activeCopilotExecReqRef = useRef<string | null>(null);
   const triggerAiReviewRef = useRef<
-    (cleanOutput: string, cmd: string, goal?: string, dialect?: string) => Promise<void>
+    (cleanOutput: string, cmd: string, goal?: string, dialect?: string, exitCode?: number) => Promise<void>
   >(async () => {});
   // Tracks finalized Unified PTY execution IDs so a queued `requestAnimationFrame`
   // `unified-pty-stream` snapshot can NEVER overwrite a completed command's full output
@@ -3274,7 +3274,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   });
 
   // Unified trigger for AI execution review (with incremental SSE streaming preview)
-  const triggerAiReview = async (cleanOutput: string, cmd: string, goal?: string, dialect?: string) => {
+  const triggerAiReview = async (cleanOutput: string, cmd: string, goal?: string, dialect?: string, exitCode?: number) => {
     setIsAiReviewing(true);
     setLiveReviewPreview(null);
     const reviewToken = ++aiOperationTokenRef.current;
@@ -3335,6 +3335,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         language: lang,
         dialect: dialect || replSessionRef.current?.dialect || null,
         maxOutputLines: reviewBudget.reviewMaxLines,
+        exitCode: typeof exitCode === 'number' ? exitCode : null,
       });
 
       if (reviewToken !== aiOperationTokenRef.current) return;
@@ -3344,7 +3345,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
         const reviewLog = formatAiReviewLog(rev, {
           agentStep,
-          maxAgentSteps: aiConfig.maxAgentSteps || 8,
+          maxAgentSteps: aiConfig.maxAgentSteps || 30,
           goal: goal || cmd,
         });
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, reviewLog).catch(ignoreNonFatal('AgentStreamView'));
@@ -4241,7 +4242,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         pendingAiOuterExecRef.current = null;
       }
       if (isAiTriggered && isAgentActive && (autoReview || aiConfig.agentMode) && !alreadyReviewedOnReplEntry) {
-        await triggerAiReview(cleanOutput, command, goal);
+        await triggerAiReview(cleanOutput, command, goal, undefined, effectiveExitCode);
       }
     } catch (cmdErr) {
       lastCmdOutcomeRef.current = {
@@ -6333,7 +6334,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const cmd = (target.data.command || '').trim();
       const dialect = target.data.replMeta?.dialect || replSessionRef.current?.dialect;
       triggerAiReviewRef
-        .current(cleanOut, cmd, t('terminal_analyze_block_goal'), dialect)
+        .current(cleanOut, cmd, t('terminal_analyze_block_goal'), dialect, target.data.exitCode)
         .catch(ignoreNonFatal('AgentStreamView'));
     },
     [t]

@@ -1536,6 +1536,7 @@ async fn review_command_execution(
     language: Option<String>,
     dialect: Option<String>,
     max_output_lines: Option<usize>,
+    exit_code: Option<i32>,
 ) -> Result<ExecutionReview, String> {
     AiEngine::review_execution(
         Some(app),
@@ -1552,6 +1553,7 @@ async fn review_command_execution(
         language,
         dialect,
         max_output_lines,
+        exit_code,
     )
     .await
 }

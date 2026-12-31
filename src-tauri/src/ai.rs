@@ -2663,6 +2663,7 @@ Live Terminal / Session Context:
         language: Option<String>,
         dialect: Option<String>,
         max_output_lines: Option<usize>,
+        exit_code: Option<i32>,
     ) -> Result<ExecutionReview, String> {
         let endpoint = base_url.clone().unwrap_or_default();
         let is_local_ollama = Self::is_local_keyless_endpoint(&endpoint);
@@ -2682,6 +2683,7 @@ Live Terminal / Session Context:
                     environment.as_deref(),
                     language.as_deref(),
                     resolved_dialect,
+                    exit_code,
                 ));
             }
         };
@@ -2701,6 +2703,7 @@ Live Terminal / Session Context:
             language.as_deref(),
             dialect.as_deref(),
             max_output_lines,
+            exit_code,
         )
         .await
         {
@@ -2714,6 +2717,7 @@ Live Terminal / Session Context:
                     environment.as_deref(),
                     language.as_deref(),
                     resolved_dialect,
+                    exit_code,
                 );
                 let fallback_note = if language.as_deref().map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false) {
                     format!("(Note: LLM live review limited: {}, showing local rule-based diagnostics)", err)
@@ -2743,6 +2747,7 @@ Live Terminal / Session Context:
         language: Option<&str>,
         dialect: Option<&str>,
         max_output_lines: Option<usize>,
+        exit_code: Option<i32>,
     ) -> Result<ExecutionReview, String> {
         let model_name = model.unwrap_or_else(|| "gpt-4o-mini".to_string());
         let candidate_urls = Self::get_candidate_chat_urls(base_url);
@@ -2938,15 +2943,39 @@ Example when goal is NOT met (Genuine error requiring next step):
             String::new()
         };
 
+        let exit_code_line = match exit_code {
+            Some(0) => {
+                if is_en {
+                    "\nCommand Exit Code: 0 (Success)\n".to_string()
+                } else {
+                    "\n命令退出码: 0（正常退出）\n".to_string()
+                }
+            }
+            Some(code) => {
+                if is_en {
+                    format!(
+                        "\nCommand Exit Code: {} (FAILED — non-zero exit! If the command used `&&`, subcommands after the failing segment did NOT execute; do NOT claim execution succeeded without errors.)\n",
+                        code
+                    )
+                } else {
+                    format!(
+                        "\n命令退出码: {}（执行失败/非零退出！若命令包含 `&&` 串联，出错步骤之后的子命令并未执行；严禁误判为执行正常或目标已达成！）\n",
+                        code
+                    )
+                }
+            }
+            None => String::new(),
+        };
+
         let user_content = if is_en {
             format!(
-                "User Goal: {}\nExecuted Command: {}\n{}Terminal Output Just Produced:\n<terminal_output>\n{}\n</terminal_output>",
-                goal, command, context_block, trimmed_output
+                "User Goal: {}\nExecuted Command: {}{}{}Terminal Output Just Produced:\n<terminal_output>\n{}\n</terminal_output>",
+                goal, command, exit_code_line, context_block, trimmed_output
             )
         } else {
             format!(
-                "用户原始目标: {}\n执行的命令: {}\n{}刚刚执行的终端输出:\n<terminal_output>\n{}\n</terminal_output>",
-                goal, command, context_block, trimmed_output
+                "用户原始目标: {}\n执行的命令: {}{}{}刚刚执行的终端输出:\n<terminal_output>\n{}\n</terminal_output>",
+                goal, command, exit_code_line, context_block, trimmed_output
             )
         };
 
@@ -3097,6 +3126,7 @@ Example when goal is NOT met (Genuine error requiring next step):
                 environment,
                 language,
                 repl_dialect,
+                exit_code,
             );
         }
 
@@ -3323,6 +3353,62 @@ mod tests {
         assert_eq!(review.analysis.len(), 2);
         assert_eq!(review.is_goal_met, false);
         assert_eq!(review.next_command, Some("find / -name \"*mysql*.log\" 2>/dev/null".to_string()));
+
+        // Numeric cells in table_rows & string analysis must coerce cleanly instead of failing deserialization
+        let numeric_table_json = r#"{
+            "summary": "已检查磁盘空间",
+            "table_headers": ["Filesystem", "Use%"],
+            "table_rows": [["/dev/mapper/rl-root", 13]],
+            "analysis": "根分区占用率较低",
+            "recommendation": "暂无需立即扩容",
+            "next_command": null,
+            "is_goal_met": true
+        }"#;
+        let rev_num = AiEngine::extract_review_json(
+            numeric_table_json,
+            "check disk",
+            "df -hT /opt",
+            "/dev/mapper/rl-root xfs 70G 8.7G 62G 13% /",
+            None,
+            Some("zh-CN"),
+        )
+        .unwrap();
+        assert_eq!(rev_num.summary, "已检查磁盘空间");
+        assert_eq!(rev_num.table_rows.unwrap()[0][1], "13");
+        assert_eq!(rev_num.analysis, vec!["根分区占用率较低"]);
+
+        // Truncated JSON must recover summary and NEVER leak bare `{`
+        let truncated_json = "{\n  \"summary\": \"findmnt 未检测到独立挂载点，导致后续 vgs/lvs 未执行\",\n  \"analysis\": [\"/opt 不是独立挂载点\"";
+        let rev_trunc = AiEngine::extract_review_json_with_dialect(
+            truncated_json,
+            "check opt lvm",
+            "df -hT /opt && findmnt /opt && vgs",
+            "Filesystem Type Size\n/dev/mapper/rl-root xfs 70G",
+            Some("Linux Bash"),
+            Some("zh-CN"),
+            None,
+            Some(1),
+        )
+        .unwrap();
+        assert_ne!(rev_trunc.summary, "{");
+        assert!(rev_trunc.summary.contains("findmnt"));
+        assert!(!rev_trunc.is_goal_met);
+
+        // Bare unparseable `{` + exit_code 1 must NEVER claim success or leak `{`
+        let rev_broken = AiEngine::extract_review_json_with_dialect(
+            "{\n",
+            "check opt lvm",
+            "df -hT /opt && findmnt /opt && vgs",
+            "Filesystem Type Size\n/dev/mapper/rl-root xfs 70G",
+            Some("Linux Bash"),
+            Some("zh-CN"),
+            None,
+            Some(1),
+        )
+        .unwrap();
+        assert_ne!(rev_broken.summary, "{");
+        assert!(!rev_broken.is_goal_met);
+        assert!(rev_broken.summary.contains("1"));
     }
 
     #[test]
@@ -3432,6 +3518,7 @@ mod tests {
             Some("Linux Bash dialect:mysql"),
             Some("en-US"),
             Some(ReplDialect::MySql),
+            None,
         );
         assert!(!mysql_err_rev.is_goal_met);
         assert_eq!(mysql_err_rev.next_command, None);

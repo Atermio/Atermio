@@ -1207,11 +1207,11 @@ export const ScheduledTasksModal: React.FC<ScheduledTasksModalProps> = ({
                               <input
                                 type="number"
                                 min={0}
-                                max={50}
-                                value={activeTask.aiMaxSteps ?? 10}
+                                max={100}
+                                value={activeTask.aiMaxSteps ?? 30}
                                 onChange={(e) =>
                                   updateActiveTask({
-                                    aiMaxSteps: Math.max(0, Math.min(50, Number(e.target.value) || 0)),
+                                    aiMaxSteps: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
                                   })
                                 }
                                 className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-slate-100"
@@ -1501,7 +1501,7 @@ export const ScheduledTasksModal: React.FC<ScheduledTasksModalProps> = ({
                             <input
                               type="number"
                               min={0}
-                              max={50}
+                              max={100}
                               value={activeTask.onFailure.maxDiagSteps}
                               onChange={(e) =>
                                 updateActiveTask({

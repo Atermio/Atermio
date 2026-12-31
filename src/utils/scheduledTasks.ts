@@ -130,7 +130,7 @@ export function createDefaultScheduledTask(name = 'Daily Health Patrol'): Schedu
     aiPrompt: '',
     skillId: null,
     aiRiskPolicy: 'follow_global',
-    aiMaxSteps: 10,
+    aiMaxSteps: 30,
     mcpServerIds: [],
     precheckCommand: null,
     riskLevel: 'safe',
@@ -247,7 +247,7 @@ export function createScheduledTaskFromSkill(
     aiPrompt: skill.instructions,
     command: skill.defaultCommands || base.command,
     aiRiskPolicy: 'follow_global',
-    aiMaxSteps: 12,
+    aiMaxSteps: 30,
     schedule: cronExpr
       ? {
           ...base.schedule,
@@ -287,7 +287,7 @@ export function createScheduledTaskFromRecipe(
     command: rawVerify && !hasUnresolvedVars ? rawVerify : 'hostname',
     aiPrompt,
     aiRiskPolicy: 'follow_global',
-    aiMaxSteps: 8,
+    aiMaxSteps: 30,
     schedule: {
       ...base.schedule,
       kind: 'daily',

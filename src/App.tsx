@@ -1476,7 +1476,7 @@ export function App() {
           apiKey: typeof parsed.apiKey === 'string' ? decryptSecret(parsed.apiKey) : '',
           autoReviewResult: parsed.autoReviewResult ?? true,
           agentMode: parsed.agentMode ?? true,
-          maxAgentSteps: parsed.maxAgentSteps || 8,
+          maxAgentSteps: parsed.maxAgentSteps || 30,
         };
       }
     } catch (nonFatalErr) {
@@ -1489,7 +1489,7 @@ export function App() {
       model: 'gpt-6.3-astra',
       autoReviewResult: true,
       agentMode: true,
-      maxAgentSteps: 8,
+      maxAgentSteps: 30,
     };
   };
 

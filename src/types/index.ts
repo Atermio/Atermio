@@ -359,7 +359,7 @@ export interface AiConfig {
   systemPrompt?: string;
   autoReviewResult?: boolean; // Enable AI execution review (default true)
   agentMode?: boolean; // Agent automation mode toggle (default false)
-  maxAgentSteps?: number; // Max steps for Agent automation (default 5)
+  maxAgentSteps?: number; // Max steps for Agent automation (default 30, max 100)
   toolsEnabled?: boolean; // Enable autonomous read-only Agent diagnostic tools (default true)
   terminalContextPreset?: AtermioContextPreset; // Terminal context window budget sent to LLM
   terminalContextMaxBlocks?: number; // Recent command/prompt blocks included when preset is 'custom'
@@ -1160,7 +1160,7 @@ export interface ScheduledTask {
   aiPrompt?: string | null;
   skillId?: string | null;
   aiRiskPolicy?: 'follow_global' | 'safe' | 'standard';
-  /** Max autonomous AI steps per host (0 = unlimited, soft ceiling 50) */
+  /** Max autonomous AI steps per host (0 = unlimited, soft ceiling 100) */
   aiMaxSteps?: number;
   /** Optional IDs of enabled outbound MCP servers this AI prompt task may invoke */
   mcpServerIds?: string[];

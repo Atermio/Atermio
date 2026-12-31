@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const MAX_RUNS_PER_TASK: usize = 50;
 /// Internal safety ceiling when the user configures `max_diag_steps = 0` (unlimited read-only steps).
-const UNLIMITED_DIAG_SOFT_CEILING: u32 = 50;
+const UNLIMITED_DIAG_SOFT_CEILING: u32 = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,7 +198,7 @@ pub struct ScheduledTask {
     /// "follow_global" (inherits main AI approval mode) | "standard" (Safe+Warning allowed, Critical blocked unless allowlisted) | "safe" (Safe only unless allowlisted)
     #[serde(default = "default_ai_risk_policy")]
     pub ai_risk_policy: String,
-    /// Max autonomous AI steps per host (0 = unlimited, soft ceiling 50)
+    /// Max autonomous AI steps per host (0 = unlimited, soft ceiling 100)
     #[serde(default = "default_ai_max_steps")]
     pub ai_max_steps: u32,
     /// Optional IDs of enabled outbound MCP servers this AI prompt task may invoke
@@ -254,7 +254,7 @@ fn default_approval_mode() -> String {
     "safe".to_string()
 }
 fn default_ai_max_steps() -> u32 {
-    10
+    30
 }
 fn default_risk_safe() -> String {
     "safe".to_string()
@@ -3450,7 +3450,7 @@ mod tests {
             ai_prompt: None,
             skill_id: None,
             ai_risk_policy: "standard".to_string(),
-            ai_max_steps: 10,
+            ai_max_steps: 30,
             mcp_server_ids: Vec::new(),
             precheck_command: None,
             risk_level: "safe".to_string(),

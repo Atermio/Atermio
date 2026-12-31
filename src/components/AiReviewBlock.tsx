@@ -58,7 +58,7 @@ export const AiReviewBlock: React.FC<AiReviewBlockProps> = ({
   review,
   isAgentMode = false,
   agentStep = 1,
-  maxAgentSteps = 8,
+  maxAgentSteps = 30,
   autoApprove = false,
   approvalMode = 'manual',
   isLatest = true,

@@ -2693,7 +2693,7 @@ export const zhCN = {
   sched_field_ai_risk_policy: 'AI 命令安全边界（复用终端三级风控）',
   sched_ai_policy_standard: '常规运维放行（推荐：允许只读与清理/维护，明确拒绝高危破坏命令）',
   sched_ai_policy_safe: '严格只读（仅允许 Safe 只读命令，其余写入建议列表）',
-  sched_field_ai_max_steps: '单机最大自主步数（0 = 不限，上限 50）',
+  sched_field_ai_max_steps: '单机最大自主步数（0 = 不限，上限 100）',
   sched_ai_allowlist_hint: '命中高危拦截的命令默认写入报告建议；确需放行可加入全局白名单逃生口',
   sched_global_allowlist_title: '全局命令白名单（全模式通用逃生口）',
   sched_global_allowlist_desc: '对终端 AI Agent、Inbound MCP 与定时任务统一生效。命中下方规则的命令可绕过风控/审批并记录审计标记，支持精确命令或 * 通配符（不支持裸 *）。',

@@ -2691,7 +2691,7 @@ export const enUS: Record<I18nKey, string> = {
   sched_field_ai_risk_policy: 'AI Command Risk Policy (3-tier Agent guard)',
   sched_ai_policy_standard: 'Standard Ops (Recommended: allow Safe & Warning maintenance; block Critical)',
   sched_ai_policy_safe: 'Strict Read-Only (allow Safe commands only; propose others)',
-  sched_field_ai_max_steps: 'Max Autonomous Steps per Host (0 = unlimited, cap 50)',
+  sched_field_ai_max_steps: 'Max Autonomous Steps per Host (0 = unlimited, cap 100)',
   sched_ai_allowlist_hint: 'Blocked high-risk commands are listed as proposed actions; add explicit exceptions in Global Allowlist if needed.',
   sched_global_allowlist_title: 'Global Command Allowlist (All Modes)',
   sched_global_allowlist_desc: 'Applies across Terminal AI Agent, Inbound MCP, and Scheduled Tasks. Matching commands bypass risk/approval gates with an audit tag. Supports exact match or * wildcards (bare * ignored).',

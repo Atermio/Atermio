@@ -261,7 +261,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     String(getInboundMcpConfig().port || 17380)
   );
   const [maxAgentStepsInput, setMaxAgentStepsInput] = useState<string>(() =>
-    String(config.maxAgentSteps || 8)
+    String(config.maxAgentSteps || 30)
   );
   const [inboundMcpStatus, setInboundMcpStatus] = useState<InboundMcpStatus | null>(null);
   const [inboundMcpBusy, setInboundMcpBusy] = useState<boolean>(false);
@@ -363,14 +363,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         providerId: resolvedProvId,
         autoReviewResult: config.autoReviewResult ?? true,
         agentMode: config.agentMode ?? true,
-        maxAgentSteps: config.maxAgentSteps || 8,
+        maxAgentSteps: config.maxAgentSteps || 30,
         toolsEnabled: config.toolsEnabled ?? isAiToolsEnabled(),
         terminalContextPreset: config.terminalContextPreset || 'standard',
         terminalContextMaxBlocks: config.terminalContextMaxBlocks,
         terminalContextMaxCharsPerBlock: config.terminalContextMaxCharsPerBlock,
         terminalContextTotalMaxChars: config.terminalContextTotalMaxChars,
       });
-      setMaxAgentStepsInput(String(config.maxAgentSteps || 8));
+      setMaxAgentStepsInput(String(config.maxAgentSteps || 30));
       setSkills(getSavedAiSkills());
       setToolsEnabledState(isAiToolsEnabled());
       setEditingSkill(null);
@@ -1604,14 +1604,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <input
                         type="number"
                         min={1}
-                        max={30}
+                        max={100}
                         value={maxAgentStepsInput}
-                        placeholder="8"
+                        placeholder="30"
                         onChange={(e) => {
                           const cleaned = e.target.value.replace(/[^\d]/g, '');
                           setMaxAgentStepsInput(cleaned);
                           const parsed = parseInt(cleaned, 10);
-                          if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 30) {
+                          if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 100) {
                             setFormData({
                               ...formData,
                               maxAgentSteps: parsed,
@@ -1620,7 +1620,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         }}
                         onBlur={() => {
                           const parsed = parseInt(maxAgentStepsInput, 10);
-                          const clamped = Math.max(1, Math.min(30, Number.isNaN(parsed) ? 8 : parsed));
+                          const clamped = Math.max(1, Math.min(100, Number.isNaN(parsed) ? 30 : parsed));
                           setMaxAgentStepsInput(String(clamped));
                           setFormData({
                             ...formData,
