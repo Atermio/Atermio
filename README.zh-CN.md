@@ -25,7 +25,7 @@
 
 <br />
 
-<img src="./docs/media/atermio-promo-zh.gif" alt="Atermio 9 镜头产品宣传动画" width="100%" />
+<img src="./docs/media/atermio-promo-zh.gif?v=2" alt="Atermio 9 镜头产品宣传动画" width="100%" />
 
 > 🎬 **高清 60fps 交互式动画 & 官方产品主页**：访问 [atermio.com/media/promo.html?lang=zh](https://atermio.com/media/promo.html?lang=zh) 在线观看 9 章节 60fps 交互宣传片，或访问官方网站 [atermio.com](https://atermio.com/?lang=zh) 体验完整中英双语产品主页。
 

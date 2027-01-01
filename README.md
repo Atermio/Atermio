@@ -25,7 +25,7 @@
 
 <br />
 
-<img src="./docs/media/atermio-promo.gif" alt="Atermio 9-Scene Product Showcase" width="100%" />
+<img src="./docs/media/atermio-promo.gif?v=2" alt="Atermio 9-Scene Product Showcase" width="100%" />
 
 > 🎬 **Interactive 60fps Web Film & Official Site**: Watch the 9-chapter 60fps interactive showcase at [atermio.com/media/promo.html](https://atermio.com/media/promo.html), or visit the official website at [atermio.com](https://atermio.com).
 
