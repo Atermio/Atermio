@@ -339,7 +339,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   } | null>(null);
   const activeCopilotExecReqRef = useRef<string | null>(null);
   const triggerAiReviewRef = useRef<
-    (cleanOutput: string, cmd: string, goal?: string, dialect?: string) => Promise<void>
+    (cleanOutput: string, cmd: string, goal?: string, dialect?: string, exitCode?: number) => Promise<void>
   >(async () => {});
   // Tracks finalized Unified PTY execution IDs so a queued `requestAnimationFrame`
   // `unified-pty-stream` snapshot can NEVER overwrite a completed command's full output
@@ -942,6 +942,11 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           }
           if (info.os_name) {
             setUnifiedOsName(info.os_name);
+            window.dispatchEvent(
+              new CustomEvent('atermio-session-os-detected', {
+                detail: { sessionId: session.id, savedId: session.savedId, osName: info.os_name },
+              })
+            );
           }
           if (typeof info.prompt === 'string') {
             const nextP = info.prompt.trim();
@@ -966,7 +971,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       localUnifiedOpenPromiseRef.current = promise;
       return promise;
     },
-    [session.id, session.type, setUnifiedActive, calculateTermCols, calculateTermRows]
+    [session.id, session.savedId, session.type, setUnifiedActive, calculateTermCols, calculateTermRows]
   );
 
   // Open persistent Unified Real PTY unconditionally for local PowerShell / Bash / Zsh sessions
@@ -2449,6 +2454,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           }, 2000);
         }
 
+        if (res?.os_name) {
+          window.dispatchEvent(
+            new CustomEvent('atermio-session-os-detected', {
+              detail: { sessionId: session.id, savedId: session.savedId, osName: res.os_name },
+            })
+          );
+        }
         const targetStr = `${userToUse}@${session.host || '127.0.0.1'}:${session.port || 22}`;
         const osStr = [res?.os_name, res?.os_kernel].filter(Boolean).join(' · ') || 'Linux Remote Host';
         const welcomeBanner = (res?.welcome_banner || '').trim();
@@ -2889,6 +2901,13 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           }, 2000);
         }
 
+        if (res?.os_name) {
+          window.dispatchEvent(
+            new CustomEvent('atermio-session-os-detected', {
+              detail: { sessionId: session.id, savedId: session.savedId, osName: res.os_name },
+            })
+          );
+        }
         const targetStr = `${effectiveUser || 'root'}@${session.host || '127.0.0.1'}:${session.port || 22}`;
         const osStr = [res?.os_name, res?.os_kernel].filter(Boolean).join(' · ') || 'Linux Remote Host';
         const welcomeBanner = (res?.welcome_banner || '').trim();
@@ -3274,7 +3293,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   });
 
   // Unified trigger for AI execution review (with incremental SSE streaming preview)
-  const triggerAiReview = async (cleanOutput: string, cmd: string, goal?: string, dialect?: string) => {
+  const triggerAiReview = async (cleanOutput: string, cmd: string, goal?: string, dialect?: string, exitCode?: number) => {
     setIsAiReviewing(true);
     setLiveReviewPreview(null);
     const reviewToken = ++aiOperationTokenRef.current;
@@ -3335,6 +3354,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         language: lang,
         dialect: dialect || replSessionRef.current?.dialect || null,
         maxOutputLines: reviewBudget.reviewMaxLines,
+        exitCode: typeof exitCode === 'number' ? exitCode : null,
       });
 
       if (reviewToken !== aiOperationTokenRef.current) return;
@@ -3344,7 +3364,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       if (isAutoLogEnabled() && isAutoLogAiEnabled()) {
         const reviewLog = formatAiReviewLog(rev, {
           agentStep,
-          maxAgentSteps: aiConfig.maxAgentSteps || 8,
+          maxAgentSteps: aiConfig.maxAgentSteps || 30,
           goal: goal || cmd,
         });
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, reviewLog).catch(ignoreNonFatal('AgentStreamView'));
@@ -4241,7 +4261,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         pendingAiOuterExecRef.current = null;
       }
       if (isAiTriggered && isAgentActive && (autoReview || aiConfig.agentMode) && !alreadyReviewedOnReplEntry) {
-        await triggerAiReview(cleanOutput, command, goal);
+        await triggerAiReview(cleanOutput, command, goal, undefined, effectiveExitCode);
       }
     } catch (cmdErr) {
       lastCmdOutcomeRef.current = {
@@ -6333,7 +6353,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       const cmd = (target.data.command || '').trim();
       const dialect = target.data.replMeta?.dialect || replSessionRef.current?.dialect;
       triggerAiReviewRef
-        .current(cleanOut, cmd, t('terminal_analyze_block_goal'), dialect)
+        .current(cleanOut, cmd, t('terminal_analyze_block_goal'), dialect, target.data.exitCode)
         .catch(ignoreNonFatal('AgentStreamView'));
     },
     [t]

@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from '../utils/i18n';
 import { buildJumpHostAuthPayload, buildSshProxyPayload } from '../utils/sshProxy';
 import { useTheme } from '../utils/theme';
+import { OsBadgeIcon } from './OsBadgeIcon';
 import {
   Cpu,
   Activity,
@@ -132,97 +133,10 @@ function resolveMetricsIpList(metrics: SystemMetrics, sessionHost?: string): str
   return out;
 }
 
-// Render native branded OS icon based on detected OS
-const getOsIcon = (osName: string) => {
-  const lower = (osName || '').toLowerCase();
-  if (lower.includes('ubuntu')) {
-    // Ubuntu classic orange logo
-    return (
-      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
-        <circle cx="12" cy="12" r="10" fill="#E95420" />
-        <circle cx="12" cy="5.2" r="1.5" fill="#fff" />
-        <circle cx="6.1" cy="15.4" r="1.5" fill="#fff" />
-        <circle cx="17.9" cy="15.4" r="1.5" fill="#fff" />
-        <path d="M12 8.2 A 3.8 3.8 0 0 0 8.2 12" stroke="#fff" strokeWidth="1.2" strokeLinecap="round" />
-        <path d="M14.7 13.6 A 3.8 3.8 0 0 0 10.3 15.3" stroke="#fff" strokeWidth="1.2" strokeLinecap="round" />
-      </svg>
-    );
-  }
-  if (lower.includes('debian')) {
-    // Debian crimson swirl logo
-    return (
-      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
-        <circle cx="12" cy="12" r="10" fill="#A80030" />
-        <path d="M11 6 C 15 6, 17 9, 16 13 C 15 17, 12 17, 10 16 C 9 14, 10 12, 12 12" stroke="#fff" strokeWidth="1.8" strokeLinecap="round" />
-      </svg>
-    );
-  }
-  if (lower.includes('centos') || lower.includes('red hat') || lower.includes('rhel') || lower.includes('rocky') || lower.includes('alma')) {
-    // Red Hat / CentOS logo
-    return (
-      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
-        <rect width="20" height="20" x="2" y="2" rx="4" fill="#EE0000" />
-        <path d="M6 14 C 8 13, 10 11, 12 11 C 14 11, 16 13, 18 14 C 17 17, 15 18, 12 18 C 9 18, 7 17, 6 14 Z" fill="#fff" />
-        <circle cx="12" cy="8.8" r="2.2" fill="#fff" />
-      </svg>
-    );
-  }
-  if (lower.includes('alpine')) {
-    // Alpine blue mountain logo
-    return (
-      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
-        <rect width="20" height="20" x="2" y="2" rx="4" fill="#0D597F" />
-        <path d="M5 18 L12 7 L15 12 L17 9 L20 18 Z" fill="#fff" />
-      </svg>
-    );
-  }
-  if (lower.includes('arch')) {
-    // Arch Linux blue arch logo
-    return (
-      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
-        <rect width="20" height="20" x="2" y="2" rx="4" fill="#1793D1" />
-        <path d="M12 4 L5 18 L8 18 L10 14 L14 14 L16 18 L19 18 Z M12 9 L13.5 12.5 L10.5 12.5 Z" fill="#fff" />
-      </svg>
-    );
-  }
-  if (lower.includes('fedora')) {
-    // Fedora blue logo
-    return (
-      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
-        <circle cx="12" cy="12" r="10" fill="#294172" />
-        <path d="M8 12 C 8 9, 11 9, 12 9 L 16 9 M12 9 L12 17" stroke="#fff" strokeWidth="2" strokeLinecap="round" />
-      </svg>
-    );
-  }
-  if (lower.includes('windows')) {
-    // Windows grid logo
-    return (
-      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
-        <path d="M3 5.5 L10.5 4.5 V11 H3 Z M11.5 4.3 L21 3 V11 H11.5 Z M3 12 H10.5 V18.5 L3 17.5 Z M11.5 12 H21 V20 L11.5 18.7 Z" fill="#00A4EF" />
-      </svg>
-    );
-  }
-  if (lower.includes('mac') || lower.includes('darwin') || lower.includes('apple')) {
-    // Apple macOS logo
-    return (
-      <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
-        <path d="M18.7 15.3 C 18 16.3 17.3 17.4 16 17.4 C 14.8 17.4 14.4 16.7 13 16.7 C 11.6 16.7 11.2 17.4 10 17.4 C 8.7 17.4 8 16.2 7.3 15.2 C 5.8 13.1 4.7 9.8 6.2 7.2 C 7 5.9 8.3 5.1 9.8 5.1 C 11 5.1 11.8 5.8 12.7 5.8 C 13.5 5.8 14.2 5.1 15.6 5.1 C 16.9 5.1 18 5.7 18.8 6.7 C 16.4 8.1 16.9 11.7 19.3 12.6 C 18.8 13.7 18.2 14.6 17.5 15.5 M14.8 4.7 C 15.3 4.1 15.7 3.2 15.6 2.3 C 14.8 2.3 13.8 2.9 13.3 3.5 C 12.8 4 12.4 5 12.5 5.9 C 13.4 6 14.3 5.3 14.8 4.7 Z" fill="#E2E8F0" />
-      </svg>
-    );
-  }
-  // Generic Linux Tux penguin icon
-  return (
-    <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none">
-      <ellipse cx="12" cy="14" rx="6" ry="7" fill="#F8FAFC" stroke="#0F172A" strokeWidth="1.5" />
-      <circle cx="12" cy="7" r="4.5" fill="#0F172A" />
-      <circle cx="10.5" cy="6.5" r="0.8" fill="#F8FAFC" />
-      <circle cx="13.5" cy="6.5" r="0.8" fill="#F8FAFC" />
-      <polygon points="12,8 10.5,10 13.5,10" fill="#F59E0B" />
-      <ellipse cx="9" cy="20" rx="2.5" ry="1.2" fill="#F59E0B" />
-      <ellipse cx="15" cy="20" rx="2.5" ry="1.2" fill="#F59E0B" />
-    </svg>
-  );
-};
+// Render shared branded OS icon based on detected OS
+const getOsIcon = (osName: string) => (
+  <OsBadgeIcon osName={osName} className="w-3.5 h-3.5 flex-shrink-0" fallbackToLinux />
+);
 
 // Generate MobaXterm-style smooth sparkline path and area fill
 const generateSparklinePaths = (data: number[], width: number, height: number, padding = 2) => {

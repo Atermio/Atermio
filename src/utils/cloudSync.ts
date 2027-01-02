@@ -29,14 +29,27 @@ import {
 import { getSavedAiSkills, saveAiSkills } from './aiSkills';
 import { getKbConfig, getSavedMcpServers, saveKbConfig, saveMcpServers } from './aiEcosystem';
 import { getSavedJumpServers, saveJumpServers } from './bastionStorage';
-import { getHubSources, saveHubSources } from './hubStorage';
+import {
+  getHubCustomKbs,
+  getHubCustomMcps,
+  getHubCustomRecipes,
+  getHubCustomSkills,
+  getHubSources,
+  saveHubCustomKbs,
+  saveHubCustomMcps,
+  saveHubCustomRecipes,
+  saveHubCustomSkills,
+  saveHubSources,
+} from './hubStorage';
 import {
   getEmailNotifyConfig,
   getReportTemplates,
   getScheduledTasks,
+  getSchedulerGlobalAllowlist,
   saveCustomReportTemplates,
   saveEmailNotifyConfig,
   saveScheduledTasks,
+  saveSchedulerGlobalAllowlist,
 } from './scheduledTasks';
 import {
   exportManagedSshKeysPortable,
@@ -455,7 +468,14 @@ export function collectScopedSnapshotData(scope: CloudSyncScope): CloudSnapshotD
   const scheduledTasks = includeSched ? getScheduledTasks() : [];
   const customTemplates = includeSched ? getReportTemplates().filter((tp) => !tp.builtin) : [];
   const emailNotifyConfig = includeSched ? getEmailNotifyConfig(false) : undefined;
+  const schedulerGlobalAllowlist = includeSched ? getSchedulerGlobalAllowlist() : [];
   const hasEmailCfg = Boolean(emailNotifyConfig && (emailNotifyConfig.smtpHost || emailNotifyConfig.enabled));
+
+  const includeHub = scope.hubSources !== false;
+  const hubSkillOverrides = includeHub ? getHubCustomSkills() : {};
+  const hubMcpOverrides = includeHub ? getHubCustomMcps() : {};
+  const hubRecipeOverrides = includeHub ? getHubCustomRecipes() : {};
+  const hubKbOverrides = includeHub ? getHubCustomKbs() : {};
 
   return {
     sessions,
@@ -465,10 +485,16 @@ export function collectScopedSnapshotData(scope: CloudSyncScope): CloudSnapshotD
     kbConfig,
     mcpServers,
     bastionProviders: scope.bastionProviders !== false ? getSavedJumpServers() : undefined,
-    hubSources: scope.hubSources !== false ? getHubSources() : undefined,
+    hubSources: includeHub ? getHubSources() : undefined,
+    hubSkillOverrides: Object.keys(hubSkillOverrides).length > 0 ? hubSkillOverrides : undefined,
+    hubMcpOverrides: Object.keys(hubMcpOverrides).length > 0 ? hubMcpOverrides : undefined,
+    hubRecipeOverrides: Object.keys(hubRecipeOverrides).length > 0 ? hubRecipeOverrides : undefined,
+    hubKbOverrides: Object.keys(hubKbOverrides).length > 0 ? hubKbOverrides : undefined,
     scheduledTasks: scheduledTasks.length > 0 ? scheduledTasks : undefined,
     reportTemplates: customTemplates.length > 0 ? customTemplates : undefined,
     emailNotifyConfig: hasEmailCfg ? emailNotifyConfig : undefined,
+    schedulerGlobalAllowlist:
+      schedulerGlobalAllowlist.length > 0 ? schedulerGlobalAllowlist : undefined,
     preferences,
     aiConfig,
     aiProviderProfiles,
@@ -555,9 +581,15 @@ export function applyScopedSnapshotData(
     managedKeys: scope.managedKeys !== false ? snapshot.managedKeys : undefined,
     bastionProviders: scope.bastionProviders !== false ? snapshot.bastionProviders : undefined,
     hubSources: scope.hubSources !== false ? snapshot.hubSources : undefined,
+    hubSkillOverrides: scope.hubSources !== false ? snapshot.hubSkillOverrides : undefined,
+    hubMcpOverrides: scope.hubSources !== false ? snapshot.hubMcpOverrides : undefined,
+    hubRecipeOverrides: scope.hubSources !== false ? snapshot.hubRecipeOverrides : undefined,
+    hubKbOverrides: scope.hubSources !== false ? snapshot.hubKbOverrides : undefined,
     scheduledTasks: scope.scheduledTasks !== false ? snapshot.scheduledTasks : undefined,
     reportTemplates: scope.scheduledTasks !== false ? snapshot.reportTemplates : undefined,
     emailNotifyConfig: scope.scheduledTasks !== false ? snapshot.emailNotifyConfig : undefined,
+    schedulerGlobalAllowlist:
+      scope.scheduledTasks !== false ? snapshot.schedulerGlobalAllowlist : undefined,
     preferences: scope.preferences ? snapshot.preferences : undefined,
     aiConfig: scope.preferences ? snapshot.aiConfig : undefined,
     aiProviderProfiles: scope.preferences ? snapshot.aiProviderProfiles : undefined,
@@ -696,9 +728,31 @@ export function mergeCloudSnapshots(
     managedKeys: keyMap.size > 0 ? Array.from(keyMap.values()) : undefined,
     bastionProviders: bastionMap.size > 0 ? Array.from(bastionMap.values()) : undefined,
     hubSources: hubMap.size > 0 ? Array.from(hubMap.values()) : undefined,
+    hubSkillOverrides: (() => {
+      const mergedMap = { ...(remote.hubSkillOverrides || {}), ...(local.hubSkillOverrides || {}) };
+      return Object.keys(mergedMap).length > 0 ? mergedMap : undefined;
+    })(),
+    hubMcpOverrides: (() => {
+      const mergedMap = { ...(remote.hubMcpOverrides || {}), ...(local.hubMcpOverrides || {}) };
+      return Object.keys(mergedMap).length > 0 ? mergedMap : undefined;
+    })(),
+    hubRecipeOverrides: (() => {
+      const mergedMap = { ...(remote.hubRecipeOverrides || {}), ...(local.hubRecipeOverrides || {}) };
+      return Object.keys(mergedMap).length > 0 ? mergedMap : undefined;
+    })(),
+    hubKbOverrides: (() => {
+      const mergedMap = { ...(remote.hubKbOverrides || {}), ...(local.hubKbOverrides || {}) };
+      return Object.keys(mergedMap).length > 0 ? mergedMap : undefined;
+    })(),
     scheduledTasks: taskMap.size > 0 ? Array.from(taskMap.values()) : undefined,
     reportTemplates: tplMap.size > 0 ? Array.from(tplMap.values()) : undefined,
     emailNotifyConfig: mergedEmailConfig as CloudSnapshotData['emailNotifyConfig'],
+    schedulerGlobalAllowlist: (() => {
+      const mergedRules = Array.from(
+        new Set([...(remote.schedulerGlobalAllowlist || []), ...(local.schedulerGlobalAllowlist || [])])
+      );
+      return mergedRules.length > 0 ? mergedRules : undefined;
+    })(),
     preferences: mergedPreferences,
     aiConfig: mergedAiConfig as CloudSnapshotData['aiConfig'],
     aiProviderProfiles: mergedAiProfiles,
@@ -1013,8 +1067,22 @@ export async function resolveCloudSyncConflict(
   if (config.scope.bastionProviders !== false && merged.bastionProviders) {
     saveJumpServers(merged.bastionProviders);
   }
-  if (config.scope.hubSources !== false && merged.hubSources) {
-    saveHubSources(merged.hubSources);
+  if (config.scope.hubSources !== false) {
+    if (merged.hubSources) {
+      saveHubSources(merged.hubSources);
+    }
+    if (merged.hubSkillOverrides) {
+      saveHubCustomSkills(merged.hubSkillOverrides);
+    }
+    if (merged.hubMcpOverrides) {
+      saveHubCustomMcps(merged.hubMcpOverrides);
+    }
+    if (merged.hubRecipeOverrides) {
+      saveHubCustomRecipes(merged.hubRecipeOverrides);
+    }
+    if (merged.hubKbOverrides) {
+      saveHubCustomKbs(merged.hubKbOverrides);
+    }
   }
   if (config.scope.scheduledTasks !== false) {
     if (merged.scheduledTasks) {
@@ -1025,6 +1093,9 @@ export async function resolveCloudSyncConflict(
     }
     if (merged.emailNotifyConfig) {
       saveEmailNotifyConfig(merged.emailNotifyConfig);
+    }
+    if (merged.schedulerGlobalAllowlist) {
+      saveSchedulerGlobalAllowlist(merged.schedulerGlobalAllowlist);
     }
   }
   if (config.scope.totpEntries !== false && merged.totpEntries?.length) {

@@ -4,6 +4,7 @@ import { Session, SessionGroup, SavedSession } from '../types';
 import { Z_LAYER } from '../utils/zIndex';
 import { formatLocalizedSessionName } from '../utils/localShell';
 import { compareSessionNaturalTieBreak, scoreSessionSearch } from '../utils/sessionSearch';
+import { OsBadgeIcon, resolveOsFamily } from './OsBadgeIcon';
 import {
   Terminal,
   Server,
@@ -482,6 +483,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
     };
   }, []);
 
+  const getSessionIcon = (
+    session: { type: Session['type']; detectedOs?: string },
+    className: string = 'w-3.5 h-3.5'
+  ) => {
+    if (
+      session.detectedOs &&
+      session.type !== 'rdp' &&
+      session.type !== 'vnc' &&
+      session.type !== 'spice' &&
+      session.type !== 'x11' &&
+      resolveOsFamily(session.detectedOs) !== 'unknown'
+    ) {
+      return <OsBadgeIcon osName={session.detectedOs} className={className} />;
+    }
+    return getIcon(session.type, className);
+  };
+
   const getIcon = (type: Session['type'], className: string = 'w-3.5 h-3.5') => {
     if (theme.isLight) {
       switch (type) {
@@ -868,7 +886,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   title={`${isCurrentActive ? t('connected_active') : t('double_click_to_open')} (${t('session_drag_tip')})`}
                 >
                   <div className="flex items-center gap-2 truncate flex-1 min-w-0 mr-1">
-                    {getIcon(session.type, isCurrentActive ? 'w-3.5 h-3.5' : 'w-3 h-3')}
+                    {getSessionIcon(session, isCurrentActive ? 'w-3.5 h-3.5' : 'w-3 h-3')}
                     <div className="truncate min-w-0 flex flex-col text-left">
                       <div className="flex items-center gap-1 min-w-0">
                         <span className={`truncate text-xs ${isCurrentActive ? 'font-semibold text-white' : 'font-medium'}`} title={session.name}>
@@ -1248,7 +1266,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     >
                       <div className="flex items-center justify-between gap-1.5 min-w-0">
                         <div className="flex items-center gap-2 truncate flex-1 min-w-0">
-                          {getIcon(session.type, 'w-3.5 h-3.5 flex-shrink-0')}
+                          {getSessionIcon(session, 'w-3.5 h-3.5 flex-shrink-0')}
                           <span className="truncate font-medium" title={session.name}>
                             {getSessionDisplayName(session.name, session.type)}
                           </span>
@@ -1381,7 +1399,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       }`}
                     >
                       <div className="flex items-center gap-2 truncate flex-1 mr-1">
-                        {getIcon(session.type)}
+                        {getSessionIcon(session)}
                         <span className="truncate text-left text-xs">{getSessionDisplayName(session.name, session.type)}</span>
                       </div>
                       <div className="flex items-center gap-1.5">
@@ -1716,7 +1734,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {contextMenu.type === 'session' && contextMenu.session && (
               <>
                 <div className="px-2.5 py-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider border-b border-slate-800/80 mb-1 flex items-center gap-1.5">
-                  {getIcon(contextMenu.session.type, 'w-3 h-3')}
+                  {getSessionIcon(contextMenu.session, 'w-3 h-3')}
                   <span className="truncate">{contextMenu.session.name}</span>
                 </div>
                 <button

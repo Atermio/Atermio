@@ -109,6 +109,8 @@ export interface Session {
   active: boolean;
   connectionStatus?: 'connected' | 'connecting' | 'disconnected' | 'error';
   connectNonce?: number;
+  /** Last detected remote/local OS string (e.g. "Rocky Linux 9.9", "Ubuntu 24.04", "Windows 11") */
+  detectedOs?: string;
 }
 
 export interface SavedSession extends Omit<Session, 'active'> {
@@ -145,6 +147,9 @@ export interface AiSkill {
   scope: 'all' | 'linux' | 'windows' | 'network';
   enabled: boolean;
   builtIn?: boolean;
+  defaultCommands?: string;
+  recommendedCron?: string;
+  executionModeHint?: 'ai_prompt' | 'command';
 }
 
 export interface AgentToolStepSummary {
@@ -356,7 +361,7 @@ export interface AiConfig {
   systemPrompt?: string;
   autoReviewResult?: boolean; // Enable AI execution review (default true)
   agentMode?: boolean; // Agent automation mode toggle (default false)
-  maxAgentSteps?: number; // Max steps for Agent automation (default 5)
+  maxAgentSteps?: number; // Max steps for Agent automation (default 30, max 100)
   toolsEnabled?: boolean; // Enable autonomous read-only Agent diagnostic tools (default true)
   terminalContextPreset?: AtermioContextPreset; // Terminal context window budget sent to LLM
   terminalContextMaxBlocks?: number; // Recent command/prompt blocks included when preset is 'custom'
@@ -1012,6 +1017,9 @@ export interface HubSkillItem {
   version: string;
   tags: string[];
   instructions: string;
+  defaultCommands?: string;
+  recommendedCron?: string;
+  executionModeHint?: 'ai_prompt' | 'command';
 }
 
 export interface HubMcpEnvField {
@@ -1038,6 +1046,8 @@ export interface HubMcpItem {
   command?: string;
   args: string[];
   url?: string;
+  headers?: Record<string, string>;
+  verifiedStatus?: 'verified' | 'template';
   envFields: HubMcpEnvField[];
   permissions: string[];
   tags: string[];
@@ -1147,7 +1157,15 @@ export interface ScheduledTask {
   schedule: ScheduledTaskSchedule;
   missedRunPolicy: 'skip' | 'catch_up_once';
   timeoutMs: number;
+  executionMode?: 'command' | 'ai_prompt';
   command: string;
+  aiPrompt?: string | null;
+  skillId?: string | null;
+  aiRiskPolicy?: 'follow_global' | 'safe' | 'standard';
+  /** Max autonomous AI steps per host (0 = unlimited, soft ceiling 100) */
+  aiMaxSteps?: number;
+  /** Optional IDs of enabled outbound MCP servers this AI prompt task may invoke */
+  mcpServerIds?: string[];
   precheckCommand?: string | null;
   riskLevel: RiskLevel;
   allowUnattendedHighRisk: boolean;

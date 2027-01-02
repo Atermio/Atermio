@@ -7,13 +7,26 @@ import {
 import { applyBackupData, collectCurrentBackupData, createBackupFile } from '../backup';
 import { mergeCloudSnapshots } from '../cloudSync';
 import {
+  getHubCustomKbs,
+  getHubCustomMcps,
+  getHubCustomRecipes,
+  getHubCustomSkills,
+  saveHubCustomKbs,
+  saveHubCustomMcps,
+  saveHubCustomRecipes,
+  saveHubCustomSkills,
+} from '../hubStorage';
+import {
   createDefaultScheduledTask,
+  createScheduledTaskFromRecipe,
   getEmailNotifyConfig,
   getReportTemplates,
   getScheduledTasks,
+  getSchedulerGlobalAllowlist,
   saveCustomReportTemplates,
   saveEmailNotifyConfig,
   saveScheduledTasks,
+  saveSchedulerGlobalAllowlist,
 } from '../scheduledTasks';
 
 describe('Config persistence, backup, and cloud sync for recent & new features', () => {
@@ -152,5 +165,138 @@ describe('Config persistence, backup, and cloud sync for recent & new features',
     expect(merged.scheduledTasks?.length).toBe(2);
     expect(merged.scheduledTasks?.find((t) => t.id === 'shared-id')?.name).toBe('Patrol Local');
     expect(merged.scheduledTasks?.find((t) => t.id === 'remote-only-id')?.name).toBe('Remote Only');
+  });
+
+  it('persists, backs up, scrubs secrets, and merges Hub custom skills, MCPs, recipes, and global allowlist', async () => {
+    saveSchedulerGlobalAllowlist(['systemctl restart nginx', 'rm -f /var/log/nginx/*.log']);
+    saveHubCustomSkills({
+      'hub-skill-custom-1': {
+        id: 'hub-skill-custom-1',
+        name: 'Custom Audit',
+        nameZh: '自定义巡检',
+        slashCommand: '/custom-audit',
+        description: 'Custom SOP',
+        descriptionZh: '自定义 SOP',
+        category: 'Custom',
+        scope: 'linux',
+        trust: 'private',
+        author: 'Local',
+        version: '1.0.0',
+        tags: ['custom'],
+        instructions: '### Check uptime',
+      },
+    });
+    saveHubCustomMcps({
+      'hub-mcp-custom-1': {
+        id: 'hub-mcp-custom-1',
+        name: 'Corp HTTP MCP',
+        nameZh: '内网 HTTP MCP',
+        description: 'Zero-dep HTTP',
+        descriptionZh: '零依赖 HTTP',
+        category: 'Custom',
+        trust: 'private',
+        author: 'Local',
+        version: '1.0.0',
+        runtime: 'http',
+        transport: 'http',
+        args: [],
+        url: 'https://mcp.corp.local/mcp',
+        headers: { Authorization: 'Bearer secret-hub-mcp-token', 'X-Env': 'prod' },
+        envFields: [],
+        permissions: [],
+        tags: ['http'],
+      },
+    });
+    saveHubCustomRecipes({
+      'recipe-custom-1': {
+        id: 'recipe-custom-1',
+        name: 'Install Agent',
+        nameZh: '安装探针',
+        description: 'Deploy agent',
+        descriptionZh: '部署探针',
+        category: 'monitoring',
+        trust: 'private',
+        author: 'Local',
+        version: '1.0.0',
+        platforms: ['linux'],
+        params: [],
+        steps: [
+          {
+            id: 's1',
+            title: 'Run',
+            titleZh: '执行',
+            risk: 'warning',
+            commandTemplate: 'echo ok',
+          },
+        ],
+        verifyCommand: 'systemctl is-active node_exporter',
+        tags: ['agent'],
+      },
+    });
+    saveHubCustomKbs({
+      'hub-kb-custom-1': {
+        id: 'hub-kb-custom-1',
+        name: 'Ops SOP',
+        nameZh: '运维排障手册',
+        description: 'Internal SOP',
+        descriptionZh: '内部 SOP',
+        category: 'Custom',
+        trust: 'private',
+        author: 'Local',
+        version: '1.0.0',
+        filename: 'ops_sop.md',
+        content: '# Ops SOP\n- Check logs',
+        tags: ['sop'],
+      },
+    });
+
+    const recipeTask = createScheduledTaskFromRecipe(getHubCustomRecipes()['recipe-custom-1'], true);
+    expect(recipeTask.executionMode).toBe('command');
+    expect(recipeTask.command).toBe('systemctl is-active node_exporter');
+
+    const dataWithSecrets = collectCurrentBackupData(true);
+    expect(dataWithSecrets.schedulerGlobalAllowlist).toEqual([
+      'systemctl restart nginx',
+      'rm -f /var/log/nginx/*.log',
+    ]);
+    expect(dataWithSecrets.hubSkillOverrides?.['hub-skill-custom-1']?.slashCommand).toBe(
+      '/custom-audit'
+    );
+    expect(dataWithSecrets.hubMcpOverrides?.['hub-mcp-custom-1']?.headers?.Authorization).toBe(
+      'Bearer secret-hub-mcp-token'
+    );
+    expect(dataWithSecrets.hubRecipeOverrides?.['recipe-custom-1']?.name).toBe('Install Agent');
+
+    // Plaintext backup must scrub Authorization header secret while preserving non-secret headers
+    const plainStr = await createBackupFile(dataWithSecrets);
+    expect(plainStr).not.toContain('secret-hub-mcp-token');
+    expect(plainStr).toContain('X-Env');
+
+    // Restore onto fresh storage
+    localStorage.clear();
+    applyBackupData(dataWithSecrets, 'overwrite');
+    expect(getSchedulerGlobalAllowlist()).toEqual([
+      'systemctl restart nginx',
+      'rm -f /var/log/nginx/*.log',
+    ]);
+    expect(getHubCustomSkills()['hub-skill-custom-1']?.nameZh).toBe('自定义巡检');
+    expect(getHubCustomMcps()['hub-mcp-custom-1']?.url).toBe('https://mcp.corp.local/mcp');
+    expect(getHubCustomRecipes()['recipe-custom-1']?.nameZh).toBe('安装探针');
+    expect(getHubCustomKbs()['hub-kb-custom-1']?.filename).toBe('ops_sop.md');
+
+    // Cloud snapshot merge combines overrides cleanly
+    const merged = mergeCloudSnapshots(
+      { sessions: [], groups: [], snippets: [], hubMcpOverrides: getHubCustomMcps() },
+      {
+        sessions: [],
+        groups: [],
+        snippets: [],
+        hubRecipeOverrides: getHubCustomRecipes(),
+        hubKbOverrides: getHubCustomKbs(),
+      }
+    );
+    expect(merged.hubMcpOverrides?.['hub-mcp-custom-1']).toBeDefined();
+    expect(merged.hubRecipeOverrides?.['recipe-custom-1']).toBeDefined();
+    expect(merged.hubKbOverrides?.['hub-kb-custom-1']).toBeDefined();
   });
 });

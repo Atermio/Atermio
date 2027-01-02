@@ -1536,6 +1536,7 @@ async fn review_command_execution(
     language: Option<String>,
     dialect: Option<String>,
     max_output_lines: Option<usize>,
+    exit_code: Option<i32>,
 ) -> Result<ExecutionReview, String> {
     AiEngine::review_execution(
         Some(app),
@@ -1552,6 +1553,7 @@ async fn review_command_execution(
         language,
         dialect,
         max_output_lines,
+        exit_code,
     )
     .await
 }
@@ -3635,6 +3637,7 @@ pub fn run() {
             mcp::resolve_mcp_open_session,
             mcp::resolve_mcp_close_session,
             mcp::revoke_mcp_gui_control,
+            ai::sync_global_command_allowlist,
             scheduler::sync_scheduler_state,
             scheduler::run_scheduled_task_now,
             scheduler::list_scheduled_task_runs,

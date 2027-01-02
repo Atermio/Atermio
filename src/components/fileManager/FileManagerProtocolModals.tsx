@@ -119,10 +119,7 @@ export const FtpSettingsModal: React.FC<FtpSettingsModalProps> = ({
   };
 
   return createPortal(
-    <div
-      className={`fixed inset-0 ${Z_LAYER.POPOVER} bg-black/70 backdrop-blur-md flex items-center justify-center p-4`}
-      onClick={onClose}
-    >
+    <div className={`fixed inset-0 ${Z_LAYER.POPOVER} bg-black/70 backdrop-blur-md flex items-center justify-center p-4`}>
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
@@ -324,10 +321,7 @@ export const SftpSettingsModal: React.FC<SftpSettingsModalProps> = ({
   };
 
   return createPortal(
-    <div
-      className={`fixed inset-0 ${Z_LAYER.POPOVER} bg-black/70 backdrop-blur-md flex items-center justify-center p-4`}
-      onClick={onClose}
-    >
+    <div className={`fixed inset-0 ${Z_LAYER.POPOVER} bg-black/70 backdrop-blur-md flex items-center justify-center p-4`}>
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}

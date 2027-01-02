@@ -1,7 +1,7 @@
 import { useState, useCallback, useMemo, useRef, useEffect, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
-import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, ExternalLaunchRequest, ScheduledNotificationEvent, ScheduledRunRecord } from './types';
+import { Session, SessionGroup, SavedSession, AiConfig, McpInboundApprovalRequest, ExternalLaunchRequest, ScheduledNotificationEvent, ScheduledRunRecord, HubDeployRecipe, HubSkillItem } from './types';
 import { useTauriEvent } from './hooks/useTauriEvent';
 import { Sidebar } from './components/Sidebar';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -10,6 +10,7 @@ import { UnifiedCommandBar } from './components/UnifiedCommandBar';
 import { PinnedSnippetsBar } from './components/PinnedSnippetsBar';
 import { AppGlobalOverlays } from './components/AppGlobalOverlays';
 import { GlobalTooltipProvider } from './components/GlobalTooltipProvider';
+import { OsBadgeIcon, resolveOsFamily } from './components/OsBadgeIcon';
 import type { PaneContextSnapshot } from './components/AiCopilotDrawer';
 import { ignoreNonFatal, reportNonFatalError } from './utils/errorHandling';
 import { Z_LAYER } from './utils/zIndex';
@@ -166,9 +167,13 @@ import {
   getEmailNotifyConfig,
   getReportTemplates,
   getScheduledTasks,
+  getSchedulerGlobalAllowlist,
   saveScheduledTasks,
   SCHEDULER_UPDATED_EVENT,
 } from './utils/scheduledTasks';
+import { getSavedAiSkills } from './utils/aiSkills';
+import { BUILTIN_HUB_SKILLS } from './data/builtinHubCatalog';
+import { getHubCustomSkills } from './utils/hubStorage';
 import {
   DEFAULT_LOCAL_SAVED_SESSION_ID,
   getSavedGroups,
@@ -182,6 +187,7 @@ import {
   toggleGroupCollapse,
   addSavedSession,
   updateSavedSession,
+  updateSavedSessionDetectedOs,
   deleteSavedSession,
   batchDeleteSavedSessions,
   batchMoveSessionsToGroup,
@@ -199,7 +205,7 @@ import { AI_CONFIG_UPDATED_EVENT } from './utils/preferencesSync';
 import { useStorageMirrors } from './hooks/useStorageMirrors';
 import { useBackgroundSyncs } from './hooks/useBackgroundSyncs';
 import { usePinnedSnippetShortcuts } from './hooks/usePinnedSnippetShortcuts';
-import { getInboundMcpConfig, getApprovalMode, getKbConfig } from './utils/aiEcosystem';
+import { getInboundMcpConfig, getApprovalMode, getKbConfig, getSavedMcpServers } from './utils/aiEcosystem';
 import { isAutoLogEnabled, appendSessionLog } from './utils/logging';
 import { upsertProviderProfile, resolveProviderId } from './utils/aiProviders';
 import { isPrivacyMaskingEnabled } from './utils/privacyMasker';
@@ -375,6 +381,8 @@ export function App() {
   const [isToolboxOpen, setIsToolboxOpen] = useState(false);
   const [isScheduledTasksOpen, setIsScheduledTasksOpen] = useState(false);
   const [scheduledTasksFocusId, setScheduledTasksFocusId] = useState<string | null>(null);
+  const [scheduledTasksInitialSkill, setScheduledTasksInitialSkill] = useState<HubSkillItem | null>(null);
+  const [scheduledTasksInitialRecipe, setScheduledTasksInitialRecipe] = useState<HubDeployRecipe | null>(null);
   const [scheduledNotifToast, setScheduledNotifToast] = useState<ScheduledNotificationEvent | null>(null);
   const [toolboxActiveCount, setToolboxActiveCount] = useState(0);
   const [isTotpVaultOpen, setIsTotpVaultOpen] = useState(false);
@@ -1470,7 +1478,7 @@ export function App() {
           apiKey: typeof parsed.apiKey === 'string' ? decryptSecret(parsed.apiKey) : '',
           autoReviewResult: parsed.autoReviewResult ?? true,
           agentMode: parsed.agentMode ?? true,
-          maxAgentSteps: parsed.maxAgentSteps || 8,
+          maxAgentSteps: parsed.maxAgentSteps || 30,
         };
       }
     } catch (nonFatalErr) {
@@ -1483,7 +1491,7 @@ export function App() {
       model: 'gpt-6.3-astra',
       autoReviewResult: true,
       agentMode: true,
-      maxAgentSteps: 8,
+      maxAgentSteps: 30,
     };
   };
 
@@ -1520,6 +1528,24 @@ export function App() {
         x11_forwarding: Boolean(s.x11Forwarding),
         device_type: s.deviceType || null,
       }));
+      const hubOverrides = getHubCustomSkills();
+      const skillMap = new Map<string, { id: string; name: string; instructions: string }>();
+      for (const s of getSavedAiSkills()) {
+        skillMap.set(s.id, { id: s.id, name: s.name, instructions: s.instructions });
+      }
+      for (const h of BUILTIN_HUB_SKILLS) {
+        const eff = hubOverrides[h.id] ? { ...h, ...hubOverrides[h.id] } : h;
+        if (!skillMap.has(h.id) || hubOverrides[h.id]) {
+          skillMap.set(h.id, { id: eff.id, name: eff.name, instructions: eff.instructions });
+        }
+      }
+      for (const [id, custom] of Object.entries(hubOverrides)) {
+        if (!skillMap.has(id)) {
+          skillMap.set(id, { id: custom.id, name: custom.name, instructions: custom.instructions });
+        }
+      }
+      const allowlistRules = getSchedulerGlobalAllowlist();
+      invoke('sync_global_command_allowlist', { rules: allowlistRules }).catch(ignoreNonFatal('App'));
       invoke('sync_scheduler_state', {
         payload: {
           tasks: getScheduledTasks(),
@@ -1532,6 +1558,10 @@ export function App() {
             model: aiConfig.model || '',
             provider: aiConfig.providerId || '',
           },
+          globalAllowlist: allowlistRules,
+          approvalMode: getApprovalMode(),
+          skills: Array.from(skillMap.values()),
+          mcpServers: getSavedMcpServers().filter((m) => m.enabled),
           privacyMasking: isPrivacyMaskingEnabled(),
           language: lang,
         },
@@ -1540,12 +1570,14 @@ export function App() {
 
     const timer = setTimeout(syncScheduler, 350);
     window.addEventListener(SCHEDULER_UPDATED_EVENT, syncScheduler);
+    window.addEventListener('atermio_hub_updated', syncScheduler);
     window.addEventListener('atermio_ai_config_updated', syncScheduler);
     window.addEventListener('atermio_backup_imported', syncScheduler);
     window.addEventListener('atermio_vault_hydrated', syncScheduler);
     return () => {
       clearTimeout(timer);
       window.removeEventListener(SCHEDULER_UPDATED_EVENT, syncScheduler);
+      window.removeEventListener('atermio_hub_updated', syncScheduler);
       window.removeEventListener('atermio_ai_config_updated', syncScheduler);
       window.removeEventListener('atermio_backup_imported', syncScheduler);
       window.removeEventListener('atermio_vault_hydrated', syncScheduler);
@@ -2114,6 +2146,33 @@ export function App() {
     );
   }, []);
 
+  // Dynamically persist & reflect detected OS icons on active and saved session lists
+  useEffect(() => {
+    const onOsDetected = (e: Event) => {
+      const detail = (e as CustomEvent<{ sessionId?: string; savedId?: string; osName?: string }>).detail;
+      const osName = detail?.osName?.trim();
+      if (!osName) return;
+      if (detail.sessionId) {
+        setActiveSessions((prev) => {
+          let changed = false;
+          const next = prev.map((s) => {
+            if (s.id === detail.sessionId && s.detectedOs !== osName) {
+              changed = true;
+              return { ...s, detectedOs: osName };
+            }
+            return s;
+          });
+          return changed ? next : prev;
+        });
+      }
+      if (detail.savedId && updateSavedSessionDetectedOs(detail.savedId, osName)) {
+        setSavedSessions(getSavedSessions());
+      }
+    };
+    window.addEventListener('atermio-session-os-detected', onOsDetected);
+    return () => window.removeEventListener('atermio-session-os-detected', onOsDetected);
+  }, []);
+
   // Jump-Host session launcher: opens a dedicated tab with jumpHost pre-configured
   const handleOpenJumpSession = useCallback(
     (target: { host: string; port?: number; user?: string; jumpHost?: string; name?: string }) => {
@@ -2209,7 +2268,19 @@ export function App() {
     setSavedSessions(getSavedSessions());
   };
 
-  const getSessionIcon = (type: Session['type']) => {
+  const getSessionIcon = (sessionOrType: Pick<Session, 'type' | 'detectedOs'> | Session['type']) => {
+    const type = typeof sessionOrType === 'string' ? sessionOrType : sessionOrType.type;
+    const detectedOs = typeof sessionOrType === 'string' ? undefined : sessionOrType.detectedOs;
+    if (
+      detectedOs &&
+      type !== 'rdp' &&
+      type !== 'vnc' &&
+      type !== 'spice' &&
+      type !== 'x11' &&
+      resolveOsFamily(detectedOs) !== 'unknown'
+    ) {
+      return <OsBadgeIcon osName={detectedOs} className="w-3.5 h-3.5" />;
+    }
     if (theme.isLight) {
       switch (type) {
         case 'local':
@@ -3606,7 +3677,7 @@ export function App() {
                           : t('session_status_disconnected')
                       }
                     />
-                    {getSessionIcon(session.type)}
+                    {getSessionIcon(session)}
                     {isEditing ? (
                       <input
                         type="text"
@@ -3812,7 +3883,7 @@ export function App() {
                                     : 'bg-slate-500'
                                 }`}
                               />
-                              <span className="flex-shrink-0">{getSessionIcon(sess.type)}</span>
+                              <span className="flex-shrink-0">{getSessionIcon(sess)}</span>
                               <div className="min-w-0 flex-1 flex flex-col">
                                 <span className="truncate font-medium text-xs leading-tight">
                                   {getSessionDisplayName(sess.name, sess.type)}
@@ -3964,7 +4035,7 @@ export function App() {
                         >
                           #{paneIndex + 1}
                         </span>
-                        <span className="shrink-0">{getSessionIcon(sess.type)}</span>
+                        <span className="shrink-0">{getSessionIcon(sess)}</span>
                         <select
                           value={sess.id}
                           onChange={(e) => handleSwitchPaneSession(paneId, e.target.value)}
@@ -4747,6 +4818,15 @@ export function App() {
         onClose={() => setIsScheduledTasksOpen(false)}
         savedSessions={savedSessions}
         initialTaskId={scheduledTasksFocusId}
+        initialSkill={scheduledTasksInitialSkill}
+        onConsumedInitialSkill={() => setScheduledTasksInitialSkill(null)}
+        initialRecipe={scheduledTasksInitialRecipe}
+        onConsumedInitialRecipe={() => setScheduledTasksInitialRecipe(null)}
+        onOpenGlobalSafetySettings={() => {
+          setIsScheduledTasksOpen(false);
+          setSettingsInitialTab('ai_features');
+          setIsSettingsOpen(true);
+        }}
       />
       </ErrorBoundary>
       )}
@@ -4838,6 +4918,18 @@ export function App() {
               detail: { command: `${slashCmd} `, targetSessionId: activeSessionId },
             })
           );
+        }}
+        onScheduleSkill={(skill) => {
+          setScheduledTasksFocusId(null);
+          setScheduledTasksInitialRecipe(null);
+          setScheduledTasksInitialSkill(skill);
+          setIsScheduledTasksOpen(true);
+        }}
+        onScheduleRecipe={(recipe) => {
+          setScheduledTasksFocusId(null);
+          setScheduledTasksInitialSkill(null);
+          setScheduledTasksInitialRecipe(recipe);
+          setIsScheduledTasksOpen(true);
         }}
       />
       </ErrorBoundary>

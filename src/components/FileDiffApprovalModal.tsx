@@ -286,10 +286,7 @@ export const FileDiffApprovalModal: React.FC<FileDiffApprovalModalProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4"
-      onClick={onClose}
-    >
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4">
       <div
         className="w-full max-w-6xl h-[86vh] flex flex-col rounded-2xl border border-slate-800/90 bg-[#0c1220] text-slate-200 shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}

@@ -463,6 +463,26 @@ export function updateSavedSession(session: SavedSession): void {
   }
 }
 
+export function updateSavedSessionDetectedOs(savedId: string, detectedOs: string): boolean {
+  const cleanOs = detectedOs.trim();
+  if (!savedId || !cleanOs) return false;
+  const rawSessions = readRawStoredSessions();
+  const idx = rawSessions.findIndex((s) => s.id === savedId);
+  if (idx === -1) return false;
+  if (rawSessions[idx].detectedOs === cleanOs) return false;
+  rawSessions[idx] = {
+    ...rawSessions[idx],
+    detectedOs: cleanOs,
+  };
+  try {
+    localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(rawSessions));
+    scheduleSessionsMirrorSync();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function deleteSavedSession(id: string): void {
   const remaining = readRawStoredSessions().filter((s) => s.id !== id);
   try {

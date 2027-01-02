@@ -407,12 +407,7 @@ export const TotpVaultModal: React.FC<TotpVaultModalProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-3 md:p-6"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-3 md:p-6">
       <div className="rr-mask w-full max-w-4xl max-h-[88vh] flex flex-col md:flex-row rounded-2xl border border-slate-800/90 bg-[#0c1220] text-slate-100 shadow-2xl overflow-hidden">
         {/* Left Navigation Column */}
         <div className="w-full md:w-56 flex-shrink-0 border-b md:border-b-0 md:border-r border-slate-800/80 bg-slate-950/60 p-3 md:p-4 flex md:flex-col gap-2">

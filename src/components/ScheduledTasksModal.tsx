@@ -19,11 +19,17 @@ import {
   Send,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
+  Terminal,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
+  AiSkill,
   EmailNotifyConfig,
+  HubDeployRecipe,
+  HubSkillItem,
+  McpServerConfig,
   ReportTemplate,
   RiskLevel,
   SavedSession,
@@ -35,13 +41,20 @@ import { useI18n } from '../utils/i18n';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import {
   createDefaultScheduledTask,
+  createScheduledTaskFromRecipe,
+  createScheduledTaskFromSkill,
   getEmailNotifyConfig,
   getReportTemplates,
   getScheduledTasks,
+  getSchedulerGlobalAllowlist,
   saveCustomReportTemplates,
   saveEmailNotifyConfig,
   saveScheduledTasks,
 } from '../utils/scheduledTasks';
+import { getSavedAiSkills } from '../utils/aiSkills';
+import { BUILTIN_HUB_SKILLS } from '../data/builtinHubCatalog';
+import { getHubCustomSkills } from '../utils/hubStorage';
+import { getApprovalMode, getSavedMcpServers } from '../utils/aiEcosystem';
 import { getErrorMessage, ignoreNonFatal } from '../utils/errorHandling';
 import { Z_LAYER } from '../utils/zIndex';
 
@@ -50,6 +63,11 @@ interface ScheduledTasksModalProps {
   onClose: () => void;
   savedSessions: SavedSession[];
   initialTaskId?: string | null;
+  initialSkill?: HubSkillItem | null;
+  onConsumedInitialSkill?: () => void;
+  initialRecipe?: HubDeployRecipe | null;
+  onConsumedInitialRecipe?: () => void;
+  onOpenGlobalSafetySettings?: () => void;
 }
 
 type LeftSection = 'tasks' | 'templates' | 'email';
@@ -59,6 +77,11 @@ export const ScheduledTasksModal: React.FC<ScheduledTasksModalProps> = ({
   onClose,
   savedSessions,
   initialTaskId,
+  initialSkill,
+  onConsumedInitialSkill,
+  initialRecipe,
+  onConsumedInitialRecipe,
+  onOpenGlobalSafetySettings,
 }) => {
   const { t, lang } = useI18n();
 
@@ -69,10 +92,17 @@ export const ScheduledTasksModal: React.FC<ScheduledTasksModalProps> = ({
   );
   const [taskSubTab, setTaskSubTab] = useState<'config' | 'history'>('config');
 
-  const [templates, setTemplates] = useState<ReportTemplate[]>(() => getReportTemplates());
+  const [templates, setTemplates] = useState<ReportTemplate[]>(() => getReportTemplates(lang));
   const [selectedTplId, setSelectedTplId] = useState<string>(
-    () => getReportTemplates()[0]?.id || 'tpl-linux-patrol'
+    () => getReportTemplates(lang)[0]?.id || 'tpl-linux-patrol'
   );
+
+  const [globalAllowlist, setGlobalAllowlist] = useState<string[]>(() => getSchedulerGlobalAllowlist());
+  const [globalApprovalMode, setGlobalApprovalMode] = useState<'manual' | 'safe' | 'full'>(() => getApprovalMode());
+  const [enabledMcpServers, setEnabledMcpServers] = useState<McpServerConfig[]>(() =>
+    getSavedMcpServers().filter((m) => m.enabled)
+  );
+  const [promptPreviewMd, setPromptPreviewMd] = useState<boolean>(false);
 
   const [emailCfg, setEmailCfg] = useState<EmailNotifyConfig>(() => getEmailNotifyConfig(true));
   const [showSmtpPass, setShowSmtpPass] = useState(false);
@@ -110,12 +140,80 @@ export const ScheduledTasksModal: React.FC<ScheduledTasksModalProps> = ({
     return all.filter((opt) => opt.searchText.includes(q));
   }, [cliSessions, targetSearch, t]);
 
+  const availableSkills = useMemo(() => {
+    if (!isOpen) return [];
+    const map = new Map<
+      string,
+      Pick<
+        AiSkill,
+        'id' | 'name' | 'nameZh' | 'slashCommand' | 'instructions' | 'defaultCommands' | 'recommendedCron' | 'executionModeHint'
+      >
+    >();
+    const hubOverrides = getHubCustomSkills();
+    for (const s of getSavedAiSkills()) {
+      map.set(s.id, s);
+    }
+    for (const h of BUILTIN_HUB_SKILLS) {
+      const effective = hubOverrides[h.id] ? { ...h, ...hubOverrides[h.id] } : h;
+      if (!map.has(h.id)) {
+        map.set(h.id, effective);
+      } else {
+        const cur = map.get(h.id)!;
+        map.set(h.id, {
+          ...cur,
+          defaultCommands: cur.defaultCommands || effective.defaultCommands,
+          recommendedCron: cur.recommendedCron || effective.recommendedCron,
+          executionModeHint: cur.executionModeHint || effective.executionModeHint,
+          instructions: hubOverrides[h.id]
+            ? effective.instructions
+            : cur.instructions && cur.instructions.length >= effective.instructions.length
+            ? cur.instructions
+            : effective.instructions,
+        });
+      }
+    }
+    for (const [id, custom] of Object.entries(hubOverrides)) {
+      if (!map.has(id)) {
+        map.set(id, custom);
+      }
+    }
+    return Array.from(map.values());
+  }, [isOpen]);
+
   useEffect(() => {
     if (!isOpen) return;
     const loadedTasks = getScheduledTasks();
-    setTasks(loadedTasks);
-    setTemplates(getReportTemplates());
+    setTemplates(getReportTemplates(lang));
     setEmailCfg(getEmailNotifyConfig(true));
+    setGlobalAllowlist(getSchedulerGlobalAllowlist());
+    setGlobalApprovalMode(getApprovalMode());
+    setEnabledMcpServers(getSavedMcpServers().filter((m) => m.enabled));
+
+    if (initialSkill) {
+      const created = createScheduledTaskFromSkill(initialSkill, lang === 'zh-CN');
+      const next = [created, ...loadedTasks];
+      setTasks(next);
+      saveScheduledTasks(next);
+      setSelectedTaskId(created.id);
+      setSection('tasks');
+      setTaskSubTab('config');
+      onConsumedInitialSkill?.();
+      return;
+    }
+
+    if (initialRecipe) {
+      const created = createScheduledTaskFromRecipe(initialRecipe, lang === 'zh-CN');
+      const next = [created, ...loadedTasks];
+      setTasks(next);
+      saveScheduledTasks(next);
+      setSelectedTaskId(created.id);
+      setSection('tasks');
+      setTaskSubTab('config');
+      onConsumedInitialRecipe?.();
+      return;
+    }
+
+    setTasks(loadedTasks);
     if (initialTaskId && loadedTasks.some((tk) => tk.id === initialTaskId)) {
       setSelectedTaskId(initialTaskId);
       setSection('tasks');
@@ -125,7 +223,7 @@ export const ScheduledTasksModal: React.FC<ScheduledTasksModalProps> = ({
         prev && loadedTasks.some((tk) => tk.id === prev) ? prev : loadedTasks[0].id
       );
     }
-  }, [isOpen, initialTaskId]);
+  }, [isOpen, initialTaskId, initialSkill, initialRecipe, lang, onConsumedInitialSkill, onConsumedInitialRecipe]);
 
   const activeTask = useMemo(
     () => tasks.find((tk) => tk.id === selectedTaskId) || null,
@@ -386,10 +484,7 @@ export const ScheduledTasksModal: React.FC<ScheduledTasksModalProps> = ({
   const isHighRisk = assessedRisk === 'warning' || assessedRisk === 'critical';
 
   const modalContent = (
-    <div
-      className={`fixed inset-0 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 ${Z_LAYER.MODAL}`}
-      onClick={onClose}
-    >
+    <div className={`fixed inset-0 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 ${Z_LAYER.MODAL}`}>
       <div
         className="w-full max-w-5xl h-[740px] max-h-[90vh] rounded-2xl border border-slate-800/90 bg-[#0c1220] shadow-2xl flex flex-col overflow-hidden text-slate-100"
         onClick={(e) => e.stopPropagation()}
@@ -948,32 +1043,305 @@ export const ScheduledTasksModal: React.FC<ScheduledTasksModalProps> = ({
                       </div>
                     </div>
 
-                    {/* Command & Pre-Check Guard & High-Risk Pre-Authorization */}
-                    <div className="space-y-3">
-                      <div>
-                        <div className="flex items-center justify-between mb-1">
-                          <label className="text-[11px] text-slate-400">
-                            {t('sched_field_command')}
-                          </label>
-                          <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-mono uppercase ${
-                              assessedRisk === 'critical'
-                                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                                : assessedRisk === 'warning'
-                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                                : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                    {/* Execution Mode & Skill Linkage & Command / AI Prompt */}
+                    <div className="p-3.5 rounded-xl bg-slate-950/50 border border-slate-800/80 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="inline-flex rounded-lg bg-slate-900 border border-slate-800 p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => updateActiveTask({ executionMode: 'command' })}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                              (activeTask.executionMode || 'command') === 'command'
+                                ? 'bg-indigo-600 text-white'
+                                : 'text-slate-400 hover:text-slate-200'
                             }`}
                           >
-                            {assessedRisk}
-                          </span>
+                            <Terminal className="w-3.5 h-3.5" />
+                            <span>{t('sched_mode_command')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateActiveTask({
+                                executionMode: 'ai_prompt',
+                                output: { ...activeTask.output, enableAiSummary: true },
+                              })
+                            }
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                              activeTask.executionMode === 'ai_prompt'
+                                ? 'bg-gradient-to-r from-indigo-600 to-sky-600 text-white'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            <span>{t('sched_mode_ai_prompt')}</span>
+                          </button>
                         </div>
-                        <textarea
-                          rows={3}
-                          value={activeTask.command}
-                          onChange={(e) => updateActiveTask({ command: e.target.value }, true)}
-                          className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-cyan-200"
-                        />
+
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] text-slate-400">{t('sched_skill_picker_label')}</span>
+                          <select
+                            value={activeTask.skillId || ''}
+                            onChange={(e) => {
+                              const sid = e.target.value || null;
+                              if (!sid) {
+                                updateActiveTask({ skillId: null });
+                                return;
+                              }
+                              const sk = availableSkills.find((item) => item.id === sid);
+                              if (!sk) return;
+                              const isCommandMode = (activeTask.executionMode || 'command') === 'command';
+                              updateActiveTask(
+                                {
+                                  skillId: sk.id,
+                                  aiPrompt: sk.instructions,
+                                  command: sk.defaultCommands || activeTask.command,
+                                  executionMode: isCommandMode ? 'ai_prompt' : activeTask.executionMode,
+                                  output: {
+                                    ...activeTask.output,
+                                    enableAiSummary: true,
+                                    aiPromptExtra: sk.instructions,
+                                  },
+                                },
+                                true
+                              );
+                            }}
+                            className="max-w-[240px] px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-[11px] text-slate-200 cursor-pointer"
+                          >
+                            <option value="">{t('sched_skill_none')}</option>
+                            {availableSkills.map((sk) => (
+                              <option key={sk.id} value={sk.id}>
+                                {sk.slashCommand} · {lang === 'zh-CN' && sk.nameZh ? sk.nameZh : sk.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
                       </div>
+
+                      {activeTask.executionMode === 'ai_prompt' ? (
+                        <div className="space-y-3">
+                          <div>
+                            <div className="flex items-center justify-between gap-2 mb-1">
+                              <label className="text-[11px] text-slate-400">
+                                {t('sched_field_ai_prompt')}
+                              </label>
+                              <div className="inline-flex rounded-md bg-slate-900 border border-slate-800 p-0.5 text-[10px]">
+                                <button
+                                  type="button"
+                                  onClick={() => setPromptPreviewMd(false)}
+                                  className={`px-2 py-0.5 rounded cursor-pointer ${
+                                    !promptPreviewMd
+                                      ? 'bg-indigo-600 text-white'
+                                      : 'text-slate-400 hover:text-slate-200'
+                                  }`}
+                                >
+                                  {t('hub_md_edit_tab')}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPromptPreviewMd(true)}
+                                  className={`px-2 py-0.5 rounded cursor-pointer ${
+                                    promptPreviewMd
+                                      ? 'bg-indigo-600 text-white'
+                                      : 'text-slate-400 hover:text-slate-200'
+                                  }`}
+                                >
+                                  {t('hub_md_preview_tab')}
+                                </button>
+                              </div>
+                            </div>
+                            {promptPreviewMd ? (
+                              <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-700 text-xs text-slate-200 max-h-56 overflow-y-auto leading-relaxed">
+                                {activeTask.aiPrompt?.trim() ? (
+                                  <MarkdownRenderer content={activeTask.aiPrompt} />
+                                ) : (
+                                  <span className="text-slate-500">{t('sched_ai_prompt_placeholder')}</span>
+                                )}
+                              </div>
+                            ) : (
+                              <textarea
+                                rows={5}
+                                value={activeTask.aiPrompt || ''}
+                                onChange={(e) => updateActiveTask({ aiPrompt: e.target.value })}
+                                placeholder={t('sched_ai_prompt_placeholder')}
+                                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100 leading-relaxed"
+                              />
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-1">
+                                {t('sched_field_ai_risk_policy')}
+                              </label>
+                              <select
+                                value={activeTask.aiRiskPolicy || 'follow_global'}
+                                onChange={(e) =>
+                                  updateActiveTask({
+                                    aiRiskPolicy: e.target.value as
+                                      | 'follow_global'
+                                      | 'safe'
+                                      | 'standard',
+                                  })
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100"
+                              >
+                                <option value="follow_global">
+                                  {t('sched_ai_policy_follow_global').replace(
+                                    '{mode}',
+                                    globalApprovalMode === 'full'
+                                      ? t('global_approval_full_short')
+                                      : globalApprovalMode === 'safe'
+                                      ? t('global_approval_safe_short')
+                                      : t('global_approval_manual_short')
+                                  )}
+                                </option>
+                                <option value="standard">{t('sched_ai_policy_standard')}</option>
+                                <option value="safe">{t('sched_ai_policy_safe')}</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-1">
+                                {t('sched_field_ai_max_steps')}
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                max={100}
+                                value={activeTask.aiMaxSteps ?? 30}
+                                onChange={(e) =>
+                                  updateActiveTask({
+                                    aiMaxSteps: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                                  })
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-slate-100"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-medium text-slate-300">
+                                {t('sched_mcp_tools_label')}
+                              </span>
+                              <span className="text-[10px] text-slate-500">
+                                {t('sched_mcp_tools_hint')}
+                              </span>
+                            </div>
+                            {enabledMcpServers.length === 0 ? (
+                              <div className="text-[11px] text-slate-500">
+                                {t('sched_mcp_tools_empty')}
+                              </div>
+                            ) : (
+                              <div className="flex flex-wrap gap-1.5">
+                                {enabledMcpServers.map((srv) => {
+                                  const selected = (activeTask.mcpServerIds || []).includes(srv.id);
+                                  return (
+                                    <label
+                                      key={srv.id}
+                                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer transition-colors ${
+                                        selected
+                                          ? 'bg-sky-500/20 border-sky-400/50 text-sky-100'
+                                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                                      }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={selected}
+                                        onChange={(e) => {
+                                          const cur = activeTask.mcpServerIds || [];
+                                          const next = e.target.checked
+                                            ? Array.from(new Set([...cur, srv.id]))
+                                            : cur.filter((id) => id !== srv.id);
+                                          updateActiveTask({ mcpServerIds: next });
+                                        }}
+                                        className="w-3 h-3 rounded"
+                                      />
+                                      <span className="truncate max-w-[180px]">{srv.name}</span>
+                                      <span className="text-[9px] font-mono opacity-70 uppercase">
+                                        {srv.transport}
+                                      </span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="text-[11px] text-sky-300/85 bg-sky-950/25 border border-sky-500/25 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+                            <span>{t('sched_ai_allowlist_hint')}</span>
+                            {onOpenGlobalSafetySettings && (
+                              <button
+                                type="button"
+                                onClick={onOpenGlobalSafetySettings}
+                                className="text-sky-300 hover:underline font-medium shrink-0 cursor-pointer"
+                              >
+                                {t('sched_open_global_safety_btn')} ({globalAllowlist.length})
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          <div>
+                            <div className="flex items-center justify-between mb-1">
+                              <label className="text-[11px] text-slate-400">
+                                {t('sched_field_command')}
+                              </label>
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-mono uppercase ${
+                                  assessedRisk === 'critical'
+                                    ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                    : assessedRisk === 'warning'
+                                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                                    : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                }`}
+                              >
+                                {assessedRisk}
+                              </span>
+                            </div>
+                            <textarea
+                              rows={3}
+                              value={activeTask.command}
+                              onChange={(e) => updateActiveTask({ command: e.target.value }, true)}
+                              className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-cyan-200"
+                            />
+                          </div>
+
+                          {isHighRisk && (
+                            <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-500/40 space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+                                  <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
+                                  <span>{t('sched_high_risk_box_title')}</span>
+                                </div>
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-medium ${
+                                    activeTask.allowUnattendedHighRisk && activeTask.authorizationHash
+                                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                      : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                  }`}
+                                >
+                                  {activeTask.allowUnattendedHighRisk && activeTask.authorizationHash
+                                    ? t('sched_high_risk_signed_badge')
+                                    : t('sched_high_risk_unsigned_badge')}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-amber-100/80 leading-relaxed">
+                                {t('sched_high_risk_box_desc')}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={handleSignHighRiskTask}
+                                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                                <span>{t('sched_high_risk_confirm_btn')}</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       <div>
                         <label className="block text-[11px] text-slate-400 mb-1">
@@ -992,39 +1360,6 @@ export const ScheduledTasksModal: React.FC<ScheduledTasksModalProps> = ({
                           className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-slate-200"
                         />
                       </div>
-
-                      {isHighRisk && (
-                        <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-500/40 space-y-2">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
-                              <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
-                              <span>{t('sched_high_risk_box_title')}</span>
-                            </div>
-                            <span
-                              className={`px-2 py-0.5 rounded text-[10px] font-medium ${
-                                activeTask.allowUnattendedHighRisk && activeTask.authorizationHash
-                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                                  : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                              }`}
-                            >
-                              {activeTask.allowUnattendedHighRisk && activeTask.authorizationHash
-                                ? t('sched_high_risk_signed_badge')
-                                : t('sched_high_risk_unsigned_badge')}
-                            </span>
-                          </div>
-                          <p className="text-[11px] text-amber-100/80 leading-relaxed">
-                            {t('sched_high_risk_box_desc')}
-                          </p>
-                          <button
-                            type="button"
-                            onClick={handleSignHighRiskTask}
-                            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <ShieldCheck className="w-3.5 h-3.5" />
-                            <span>{t('sched_high_risk_confirm_btn')}</span>
-                          </button>
-                        </div>
-                      )}
                     </div>
 
                     {/* Output & Report Modes */}
@@ -1166,7 +1501,7 @@ export const ScheduledTasksModal: React.FC<ScheduledTasksModalProps> = ({
                             <input
                               type="number"
                               min={0}
-                              max={50}
+                              max={100}
                               value={activeTask.onFailure.maxDiagSteps}
                               onChange={(e) =>
                                 updateActiveTask({
@@ -1415,6 +1750,8 @@ export const ScheduledTasksModal: React.FC<ScheduledTasksModalProps> = ({
                                 className={`px-2 py-0.5 rounded text-[10px] font-mono uppercase ${
                                   run.status === 'success'
                                     ? 'bg-emerald-500/20 text-emerald-300'
+                                    : run.status === 'warning' || run.status === 'partial_failure'
+                                    ? 'bg-amber-500/20 text-amber-300'
                                     : 'bg-rose-500/20 text-rose-300'
                                 }`}
                               >

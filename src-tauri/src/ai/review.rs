@@ -2,15 +2,257 @@
 //! (zero network or Tauri I/O dependencies).
 
 use super::{AiEngine, ExecutionReview, HostShellDialect};
-use serde::Deserialize;
+
+fn json_value_to_cell_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Null => "-".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn is_preferred_review_json(v: &serde_json::Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    obj.contains_key("summary")
+        || obj.contains_key("analysis")
+        || obj.contains_key("recommendation")
+        || obj.contains_key("is_goal_met")
+        || obj.contains_key("next_command")
+}
+
+/// Robustly extracts a JSON object from an LLM review reply, tolerating markdown fences,
+/// extra prose, duplicate trailing braces, or braces in preceding code blocks.
+fn extract_review_json_value(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+
+    // 1. Inspect fenced code blocks (preferring the last valid JSON object with review keys)
+    let mut fence_candidates: Vec<serde_json::Value> = Vec::new();
+    let mut cursor = trimmed;
+    while let Some(open_idx) = cursor.find("```") {
+        let after_open = &cursor[open_idx + 3..];
+        let Some(nl_idx) = after_open.find('\n') else {
+            break;
+        };
+        let body_and_rest = &after_open[nl_idx + 1..];
+        let Some(close_idx) = body_and_rest.find("```") else {
+            break;
+        };
+        let block = body_and_rest[..close_idx].trim();
+        if block.starts_with('{') && block.ends_with('}') {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(block) {
+                if v.is_object() {
+                    fence_candidates.push(v);
+                }
+            }
+        }
+        cursor = &body_and_rest[close_idx + 3..];
+    }
+    if let Some(best) = fence_candidates
+        .iter()
+        .rev()
+        .find(|v| is_preferred_review_json(v))
+    {
+        return Some(best.clone());
+    }
+    if let Some(last) = fence_candidates.pop() {
+        return Some(last);
+    }
+
+    // 2. Quote-aware balanced `{ ... }` span scanner
+    let bytes = trimmed.as_bytes();
+    let mut span_candidates: Vec<serde_json::Value> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth: i32 = 0;
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut j = start;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                if let Ok(v) =
+                                    serde_json::from_str::<serde_json::Value>(&trimmed[start..=j])
+                                {
+                                    if v.is_object() {
+                                        span_candidates.push(v);
+                                        i = j;
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    if let Some(best) = span_candidates
+        .iter()
+        .rev()
+        .find(|v| is_preferred_review_json(v))
+    {
+        return Some(best.clone());
+    }
+    span_candidates.pop()
+}
+
+/// Decodes a JSON string starting at the opening `"` byte index, even if truncated before closing `"`.
+fn decode_partial_json_string(src: &str, open_quote_idx: usize) -> Option<(String, usize)> {
+    let bytes = src.as_bytes();
+    if open_quote_idx >= bytes.len() || bytes[open_quote_idx] != b'"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = open_quote_idx + 1;
+    while i < bytes.len() {
+        let ch = src[i..].chars().next()?;
+        if ch == '\\' {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            let esc = src[i..].chars().next()?;
+            match esc {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'u' if i + 5 <= bytes.len() => {
+                    if let Ok(code) = u32::from_str_radix(&src[i + 1..i + 5], 16) {
+                        if let Some(uc) = char::from_u32(code) {
+                            out.push(uc);
+                        }
+                    }
+                    i += 4;
+                }
+                other => out.push(other),
+            }
+            i += esc.len_utf8();
+        } else if ch == '"' {
+            return Some((out, i + 1));
+        } else {
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if out.trim().is_empty() {
+        None
+    } else {
+        Some((out, bytes.len()))
+    }
+}
+
+fn extract_partial_json_string_field(src: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let pos = src.find(&needle)?;
+    let rest = &src[pos + needle.len()..];
+    let colon_rel = rest.find(':')?;
+    let after_colon = rest[colon_rel + 1..].trim_start();
+    if !after_colon.starts_with('"') {
+        return None;
+    }
+    let abs_quote = pos + needle.len() + colon_rel + 1
+        + (rest[colon_rel + 1..].len() - after_colon.len());
+    let (val, _) = decode_partial_json_string(src, abs_quote)?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn extract_partial_json_string_array_field(src: &str, key: &str) -> Vec<String> {
+    let needle = format!("\"{}\"", key);
+    let Some(pos) = src.find(&needle) else {
+        return Vec::new();
+    };
+    let rest = &src[pos + needle.len()..];
+    let Some(colon_rel) = rest.find(':') else {
+        return Vec::new();
+    };
+    let after_colon = rest[colon_rel + 1..].trim_start();
+    if !after_colon.starts_with('[') {
+        return Vec::new();
+    }
+    let start_bracket = pos + needle.len() + colon_rel + 1
+        + (rest[colon_rel + 1..].len() - after_colon.len());
+    let mut items = Vec::new();
+    let mut idx = start_bracket + 1;
+    let bytes = src.as_bytes();
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b']' {
+            break;
+        }
+        if b == b'"' {
+            if let Some((val, next_idx)) = decode_partial_json_string(src, idx) {
+                let t = val.trim();
+                if !t.is_empty() {
+                    items.push(t.to_string());
+                }
+                idx = next_idx;
+                continue;
+            }
+            break;
+        }
+        idx += 1;
+    }
+    items
+}
+
+fn looks_like_raw_json_or_fence_line(line: &str) -> bool {
+    let t = line.trim();
+    t.is_empty()
+        || t == "{"
+        || t == "}"
+        || t == "["
+        || t == "]"
+        || t.starts_with("```")
+        || t.starts_with('{')
+        || t.starts_with("\"summary\"")
+        || t.starts_with("\"analysis\"")
+}
 
 impl AiEngine {
     /// Extracts ExecutionReview JSON structure from LLM response text
     pub fn extract_review_json(raw: &str, goal: &str, command: &str, output: &str, environment: Option<&str>, language: Option<&str>) -> Result<ExecutionReview, String> {
         let inferred = Self::detect_repl_dialect_from_env(environment.unwrap_or(""), None);
-        Self::extract_review_json_with_dialect(raw, goal, command, output, environment, language, inferred)
+        Self::extract_review_json_with_dialect(raw, goal, command, output, environment, language, inferred, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn extract_review_json_with_dialect(
         raw: &str,
         goal: &str,
@@ -19,96 +261,169 @@ impl AiEngine {
         environment: Option<&str>,
         language: Option<&str>,
         repl_dialect: Option<crate::repl_dialect::ReplDialect>,
+        exit_code: Option<i32>,
     ) -> Result<ExecutionReview, String> {
-        #[derive(Deserialize)]
-        struct ReviewJson {
-            summary: Option<String>,
-            table_headers: Option<Vec<String>>,
-            table_rows: Option<Vec<Vec<String>>>,
-            analysis: Option<Vec<String>>,
-            recommendation: Option<String>,
-            next_command: Option<String>,
-            is_goal_met: Option<bool>,
+        let is_en = language.map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
+        let has_nonzero_exit = exit_code.is_some_and(|c| c != 0);
+        let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
+
+        if let Some(val) = extract_review_json_value(trimmed) {
+            if let Some(obj) = val.as_object() {
+                let summary_opt = obj
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let table_headers = obj
+                    .get("table_headers")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().map(json_value_to_cell_string).collect::<Vec<_>>())
+                    .filter(|v| !v.is_empty());
+                let table_rows = obj
+                    .get("table_rows")
+                    .and_then(|v| v.as_array())
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|r| {
+                                r.as_array().map(|cells| {
+                                    cells.iter().map(json_value_to_cell_string).collect::<Vec<_>>()
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| !v.is_empty());
+                let analysis = match obj.get("analysis") {
+                    Some(serde_json::Value::Array(arr)) => arr
+                        .iter()
+                        .map(json_value_to_cell_string)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>(),
+                    Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                        vec![s.trim().to_string()]
+                    }
+                    _ => Vec::new(),
+                };
+                let recommendation = obj
+                    .get("recommendation")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+                    .map(str::to_string);
+                let mut next_command = obj
+                    .get("next_command")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+                    .map(str::to_string);
+                let mut is_goal_met = match obj.get("is_goal_met") {
+                    Some(serde_json::Value::Bool(b)) => Some(*b),
+                    Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+
+                // Safety guard: If the executed command succeeded (exit 0 / no error output)
+                // and the user's goal was asking about an error (e.g. "为什么报错"),
+                // prevent the LLM from hallucinating an infinite troubleshooting loop!
+                let lower_out = output.to_lowercase();
+                let has_dialect_err = repl_dialect
+                    .and_then(|d| crate::repl_dialect::detect_statement_error(d, output))
+                    .is_some();
+                let has_out_err = has_nonzero_exit
+                    || has_dialect_err
+                    || lower_out.contains("% unrecognized")
+                    || lower_out.contains("% wrong")
+                    || lower_out.contains("% invalid")
+                    || lower_out.contains("% ambiguous")
+                    || lower_out.contains("% incomplete")
+                    || lower_out.contains("syntax error")
+                    || lower_out.contains("error:")
+                    || lower_out.contains("command not found")
+                    || lower_out.contains("permission denied");
+
+                let lower_goal = goal.to_lowercase();
+                let is_diag_goal = lower_goal.contains("为什么")
+                    || lower_goal.contains("报错")
+                    || lower_goal.contains("排查")
+                    || lower_goal.contains("排障")
+                    || lower_goal.contains("why")
+                    || lower_goal.contains("error")
+                    || lower_goal.contains("troubleshoot");
+
+                if !has_out_err && is_diag_goal {
+                    let summary_text = summary_opt.as_deref().unwrap_or("");
+                    let lower_sum = summary_text.to_lowercase();
+                    if lower_sum.contains("正常")
+                        || lower_sum.contains("成功")
+                        || lower_sum.contains("success")
+                        || lower_sum.contains("未出现任何报错")
+                        || lower_sum.contains("无报错")
+                        || lower_sum.contains("未报错")
+                        || is_goal_met == Some(false)
+                    {
+                        is_goal_met = Some(true);
+                        next_command = None;
+                    }
+                }
+
+                return Ok(ExecutionReview {
+                    goal: goal.to_string(),
+                    executed_command: command.to_string(),
+                    summary: summary_opt.unwrap_or_else(|| {
+                        if has_nonzero_exit {
+                            let code = exit_code.unwrap_or(1);
+                            if is_en {
+                                format!("Command exited with non-zero status ({}).", code)
+                            } else {
+                                format!("命令以非零退出码 ({}) 结束。", code)
+                            }
+                        } else if is_en {
+                            "Command execution completed.".to_string()
+                        } else {
+                            "命令已执行完成。".to_string()
+                        }
+                    }),
+                    table_headers,
+                    table_rows,
+                    analysis,
+                    recommendation,
+                    next_command,
+                    is_goal_met: is_goal_met.unwrap_or(!has_nonzero_exit),
+                });
+            }
         }
 
-        let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
-        let json_str = if let Some(start) = trimmed.find("```json") {
-            let after = &trimmed[start + 7..];
-            if let Some(end) = after.find("```") {
-                after[..end].trim()
+        // Recover fields from truncated/malformed JSON before falling back to offline heuristics
+        if let Some(recovered_summary) = extract_partial_json_string_field(trimmed, "summary") {
+            let recovered_analysis = extract_partial_json_string_array_field(trimmed, "analysis");
+            let recovered_rec = extract_partial_json_string_field(trimmed, "recommendation");
+            let recovered_next = extract_partial_json_string_field(trimmed, "next_command");
+            let recovered_goal_met = if trimmed.contains("\"is_goal_met\": true")
+                || trimmed.contains("\"is_goal_met\":true")
+            {
+                !has_nonzero_exit
+            } else if trimmed.contains("\"is_goal_met\": false")
+                || trimmed.contains("\"is_goal_met\":false")
+            {
+                false
             } else {
-                trimmed
-            }
-        } else if let Some(start) = trimmed.find('{') {
-            if let Some(end) = trimmed.rfind('}') {
-                if end > start {
-                    &trimmed[start..=end]
-                } else {
-                    trimmed
-                }
-            } else {
-                trimmed
-            }
-        } else {
-            trimmed
-        };
-
-        if let Ok(mut parsed) = serde_json::from_str::<ReviewJson>(json_str) {
-            let is_en = language.map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
-
-            // Safety guard: If the executed command succeeded with NO error output,
-            // and the user's goal was asking about an error (e.g. "为什么报错"),
-            // prevent the LLM from hallucinating an infinite troubleshooting loop!
-            let lower_out = output.to_lowercase();
-            let has_dialect_err = repl_dialect
-                .and_then(|d| crate::repl_dialect::detect_statement_error(d, output))
-                .is_some();
-            let has_out_err = has_dialect_err
-                || lower_out.contains("% unrecognized")
-                || lower_out.contains("% wrong")
-                || lower_out.contains("% invalid")
-                || lower_out.contains("% ambiguous")
-                || lower_out.contains("% incomplete")
-                || lower_out.contains("syntax error")
-                || lower_out.contains("error:")
-                || lower_out.contains("command not found")
-                || lower_out.contains("permission denied");
-
-            let lower_goal = goal.to_lowercase();
-            let is_diag_goal = lower_goal.contains("为什么")
-                || lower_goal.contains("报错")
-                || lower_goal.contains("排查")
-                || lower_goal.contains("排障")
-                || lower_goal.contains("why")
-                || lower_goal.contains("error")
-                || lower_goal.contains("troubleshoot");
-
-            if !has_out_err && is_diag_goal {
-                let summary_text = parsed.summary.as_deref().unwrap_or("");
-                let lower_sum = summary_text.to_lowercase();
-                if lower_sum.contains("正常")
-                    || lower_sum.contains("成功")
-                    || lower_sum.contains("success")
-                    || lower_sum.contains("未出现任何报错")
-                    || lower_sum.contains("无报错")
-                    || lower_sum.contains("未报错")
-                    || parsed.is_goal_met == Some(false)
-                {
-                    parsed.is_goal_met = Some(true);
-                    parsed.next_command = None;
-                }
-            }
-
+                recovered_next.is_none() && !has_nonzero_exit
+            };
             return Ok(ExecutionReview {
                 goal: goal.to_string(),
                 executed_command: command.to_string(),
-                summary: parsed.summary.unwrap_or_else(|| if is_en { "Command execution completed.".to_string() } else { "命令已执行完成。".to_string() }),
-                table_headers: parsed.table_headers,
-                table_rows: parsed.table_rows,
-                analysis: parsed.analysis.unwrap_or_default(),
-                recommendation: parsed.recommendation,
-                next_command: parsed.next_command.filter(|c| !c.trim().is_empty()),
-                is_goal_met: parsed.is_goal_met.unwrap_or(false),
+                summary: recovered_summary,
+                table_headers: None,
+                table_rows: None,
+                analysis: recovered_analysis,
+                recommendation: recovered_rec,
+                next_command: recovered_next,
+                is_goal_met: recovered_goal_met,
             });
         }
 
@@ -119,9 +434,14 @@ impl AiEngine {
             environment,
             language,
             repl_dialect,
+            exit_code,
         );
-        if let Some(first_line) = trimmed.lines().find(|l| !l.trim().is_empty()) {
-            fallback.summary = first_line.trim().to_string();
+        if let Some(first_line) = trimmed
+            .lines()
+            .map(str::trim)
+            .find(|l| !looks_like_raw_json_or_fence_line(l))
+        {
+            fallback.summary = first_line.chars().take(240).collect();
         }
         Ok(fallback)
     }
@@ -153,7 +473,7 @@ impl AiEngine {
     /// Local heuristic diagnostic review engine (zero-dependency offline fallback)
     pub fn heuristic_review(goal: &str, command: &str, output: &str, environment: Option<&str>, language: Option<&str>) -> ExecutionReview {
         let inferred = Self::detect_repl_dialect_from_env(environment.unwrap_or(""), None);
-        Self::heuristic_review_with_dialect(goal, command, output, environment, language, inferred)
+        Self::heuristic_review_with_dialect(goal, command, output, environment, language, inferred, None)
     }
 
     pub(super) fn heuristic_review_with_dialect(
@@ -163,6 +483,7 @@ impl AiEngine {
         environment: Option<&str>,
         language: Option<&str>,
         repl_dialect: Option<crate::repl_dialect::ReplDialect>,
+        exit_code: Option<i32>,
     ) -> ExecutionReview {
         let is_en = language.map(|l| l.to_lowercase().starts_with("en")).unwrap_or(false);
         let trimmed_output = output.trim();
@@ -537,6 +858,48 @@ impl AiEngine {
                 } else {
                     "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 ProcessName, Id, @{Name='Memory(MB)';Expression={[math]::Round($_.WorkingSet64/1MB,2)}}".to_string()
                 }),
+                is_goal_met: false,
+            };
+        }
+
+        if let Some(code) = exit_code.filter(|&c| c != 0) {
+            let is_chained = command.contains("&&");
+            let summary = if is_en {
+                if is_chained {
+                    format!("Command exited with non-zero status ({}); later `&&` subcommands did not execute.", code)
+                } else {
+                    format!("Command exited with non-zero status ({}).", code)
+                }
+            } else if is_chained {
+                format!("命令以非零退出码 ({}) 结束，串联命令中后续子命令未执行。", code)
+            } else {
+                format!("命令以非零退出码 ({}) 结束，执行未成功。", code)
+            };
+            let analysis = if is_en {
+                vec![
+                    format!("Process exit code: {} (non-zero indicates failure even without stderr text)", code),
+                    format!("Terminal returned {} line(s) of partial output before stopping.", trimmed_output.lines().count()),
+                ]
+            } else {
+                vec![
+                    format!("进程退出码为 {}（即使没有 stderr 报错文本，非零退出码也表示子命令失败）", code),
+                    format!("中断前终端仅返回了 {} 行部分输出。", trimmed_output.lines().count()),
+                ]
+            };
+            let recommendation = if is_en {
+                Some("Inspect which subcommand returned non-zero (e.g., use `findmnt -T <path>` instead of `findmnt <path>` for non-mountpoint directories, or separate commands with `;`).".to_string())
+            } else {
+                Some("建议分段排查返回非零退出码的子命令（例如检查非挂载点目录时应使用 `findmnt -T <路径>`，或改用 `;` 分隔避免短路中断）。".to_string())
+            };
+            return ExecutionReview {
+                goal: goal.to_string(),
+                executed_command: command.to_string(),
+                summary,
+                table_headers: None,
+                table_rows: None,
+                analysis,
+                recommendation,
+                next_command: None,
                 is_goal_met: false,
             };
         }

@@ -551,7 +551,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
                 goal={reviewGoal}
                 isAgentMode={isAgentActive}
                 agentStep={block.data.agentStep}
-                maxAgentSteps={aiConfig.maxAgentSteps || 8}
+                maxAgentSteps={aiConfig.maxAgentSteps || 30}
                 autoApprove={approvalMode === 'full' && !unifiedAltScreenActive}
                 approvalMode={approvalMode}
                 isLatest={isLatestActiveReview}
