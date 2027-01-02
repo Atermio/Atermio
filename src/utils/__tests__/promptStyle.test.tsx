@@ -194,4 +194,37 @@ describe('promptStyle store, parser, and TerminalPromptBadge', () => {
       'PS E:\\AITerminal master* ↑1'
     );
   });
+
+  it('inherits parent terminal font size and scales segment heights in em across all prompt styles', () => {
+    const { container, rerender } = render(
+      <div style={{ fontSize: '18px' }}>
+        <TerminalPromptBadge promptText="[root@prod-01 /etc/nginx]#" styleMode="ribbon" themeId="default" isRemote />
+      </div>
+    );
+    const ribbon = container.querySelector('[data-prompt-style="ribbon"]');
+    expect(ribbon?.className).toContain('text-[0.96em]');
+    expect(ribbon?.className).not.toContain('text-[11.5px]');
+    const ribbonSeg = container.querySelector('[data-prompt-seg="true"]') as HTMLElement | null;
+    expect(ribbonSeg?.style.height).toBe('1.74em');
+    const chevron = container.querySelector('svg[aria-hidden="true"]') as SVGElement | null;
+    expect(chevron?.style.height).toBe('1.74em');
+
+    rerender(
+      <div style={{ fontSize: '18px' }}>
+        <TerminalPromptBadge promptText="[root@prod-01 /etc/nginx]#" styleMode="pills" themeId="default" isRemote />
+      </div>
+    );
+    const pills = container.querySelector('[data-prompt-style="pills"]');
+    expect(pills?.className).toContain('text-[0.96em]');
+    const pillsSeg = container.querySelector('[data-prompt-seg="true"]') as HTMLElement | null;
+    expect(pillsSeg?.style.height).toBe('1.74em');
+
+    rerender(
+      <div style={{ fontSize: '18px' }}>
+        <TerminalPromptBadge promptText="PS E:\\AITerminal>" styleMode="classic" themeId="dark" />
+      </div>
+    );
+    const classic = container.querySelector('[data-prompt-style="classic"]');
+    expect(classic?.className).not.toContain('text-xs');
+  });
 });

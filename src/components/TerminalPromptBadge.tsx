@@ -359,9 +359,7 @@ export const TerminalPromptBadge: React.FC<TerminalPromptBadgeProps> = ({
     return (
       <span
         data-prompt-style="classic"
-        className={`inline font-mono text-xs select-text ${
-          isHistory ? 'align-baseline' : 'leading-5'
-        }`}
+        className={`inline font-mono select-text ${isHistory ? 'align-baseline' : ''}`}
       >
         <span
           className="font-semibold whitespace-pre-wrap break-words"
@@ -372,7 +370,7 @@ export const TerminalPromptBadge: React.FC<TerminalPromptBadgeProps> = ({
         {showGit && gitStatus && (
           <>
             {' '}
-            <span title={gitTooltip} className="inline font-mono text-xs">
+            <span title={gitTooltip} className="inline font-mono">
               <span style={{ color: palette.classicParen }}>(</span>
               <span className="font-semibold" style={{ color: palette.classicGit }}>
                 {gitStatus.branch}
@@ -421,7 +419,7 @@ export const TerminalPromptBadge: React.FC<TerminalPromptBadgeProps> = ({
     return (
       <span
         data-prompt-style="plain"
-        className="font-mono text-xs font-semibold whitespace-pre-wrap break-words select-text"
+        className="font-mono font-semibold whitespace-pre-wrap break-words select-text"
         style={{ color: plainColor }}
       >
         {parsed.raw}
@@ -438,14 +436,14 @@ export const TerminalPromptBadge: React.FC<TerminalPromptBadgeProps> = ({
       <span
         data-prompt-style={styleMode}
         data-prompt-kind="special"
-        className={`inline font-mono text-xs select-text ${
+        className={`inline font-mono select-text ${
           isHistory ? 'opacity-80 hover:opacity-100 transition-opacity mr-1.5' : 'mr-0.5'
         }`}
       >
         {parsed.badge && (
           <>
             <span
-              className="inline-block align-middle px-1.5 mr-1 rounded text-[11px] font-semibold leading-[18px] whitespace-nowrap select-text"
+              className="inline-block align-middle px-1.5 mr-1 rounded text-[0.92em] font-semibold leading-[1.5em] whitespace-nowrap select-text"
               style={{
                 backgroundColor: badgeCol.pillBg,
                 color: badgeFg,
@@ -487,13 +485,13 @@ export const TerminalPromptBadge: React.FC<TerminalPromptBadgeProps> = ({
       text: parsed.identity,
       palette: basePair[0],
       bold: true,
-      maxWidthClass: 'max-w-[200px]',
+      maxWidthClass: 'max-w-[17em]',
     },
     {
       text: parsed.cwd,
       title: parsed.cwd.length > 26 ? parsed.cwd : undefined,
       palette: basePair[1],
-      maxWidthClass: 'max-w-[240px]',
+      maxWidthClass: 'max-w-[21em]',
     },
   ];
 
@@ -502,12 +500,12 @@ export const TerminalPromptBadge: React.FC<TerminalPromptBadgeProps> = ({
       text: formatGitRibbonLabel(gitStatus),
       title: gitTooltip,
       palette: gitStatus.dirty ? palette.gitDirty : palette.gitClean,
-      maxWidthClass: 'max-w-[180px]',
+      maxWidthClass: 'max-w-[16em]',
     });
   }
 
-  const heightPx = isHistory ? 18 : 20;
-  const chevronW = 8;
+  const segHeightEm = isHistory ? '1.56em' : '1.74em';
+  const chevronWidthEm = isHistory ? '0.64em' : '0.7em';
 
   // IMPORTANT: Use pure `inline` / `inline-block` (ZERO `flex`/`inline-flex` containers)
   // so Chromium's Selection.toString() copies segments + command on ONE single line with no `\n` breaks.
@@ -516,7 +514,7 @@ export const TerminalPromptBadge: React.FC<TerminalPromptBadgeProps> = ({
       <span
         data-prompt-style="pills"
         data-prompt-role={parsed.isRoot ? 'root' : parsed.isRemote ? 'remote' : 'local'}
-        className={`inline font-mono text-[11.5px] select-text ${
+        className={`inline font-mono text-[0.96em] select-text ${
           isHistory ? 'opacity-80 hover:opacity-100 transition-opacity mr-1.5' : 'mr-0.5'
         }`}
       >
@@ -534,8 +532,8 @@ export const TerminalPromptBadge: React.FC<TerminalPromptBadgeProps> = ({
                   backgroundColor: seg.palette.pillBg,
                   color: fg,
                   border: `1px solid ${seg.palette.pillBorder}`,
-                  height: `${heightPx}px`,
-                  lineHeight: `${heightPx - 2}px`,
+                  height: segHeightEm,
+                  lineHeight: `calc(${segHeightEm} - 2px)`,
                 }}
               >
                 {seg.text}
@@ -554,7 +552,7 @@ export const TerminalPromptBadge: React.FC<TerminalPromptBadgeProps> = ({
     <span
       data-prompt-style="ribbon"
       data-prompt-role={parsed.isRoot ? 'root' : parsed.isRemote ? 'remote' : 'local'}
-      className={`inline font-mono text-[11.5px] whitespace-nowrap select-text ${
+      className={`inline font-mono text-[0.96em] whitespace-nowrap select-text ${
         isHistory ? 'opacity-80 hover:opacity-100 transition-opacity mr-1.5' : 'mr-0.5'
       }`}
     >
@@ -571,10 +569,10 @@ export const TerminalPromptBadge: React.FC<TerminalPromptBadgeProps> = ({
               style={{
                 backgroundColor: seg.palette.bg,
                 color: seg.palette.fg,
-                height: `${heightPx}px`,
-                lineHeight: `${heightPx}px`,
-                paddingLeft: idx === 0 ? '7px' : '6px',
-                paddingRight: '6px',
+                height: segHeightEm,
+                lineHeight: segHeightEm,
+                paddingLeft: idx === 0 ? '0.6em' : '0.52em',
+                paddingRight: '0.52em',
                 borderTopLeftRadius: idx === 0 ? '4px' : undefined,
                 borderBottomLeftRadius: idx === 0 ? '4px' : undefined,
               }}
@@ -583,19 +581,19 @@ export const TerminalPromptBadge: React.FC<TerminalPromptBadgeProps> = ({
             </span>
             <svg
               aria-hidden="true"
-              width={chevronW}
-              height={heightPx}
-              viewBox={`0 0 ${chevronW} ${heightPx}`}
+              viewBox="0 0 8 20"
+              preserveAspectRatio="none"
               className="inline-block align-middle select-none pointer-events-none"
-              style={{ backgroundColor: nextSeg ? nextSeg.palette.bg : 'transparent' }}
+              style={{
+                width: chevronWidthEm,
+                height: segHeightEm,
+                backgroundColor: nextSeg ? nextSeg.palette.bg : 'transparent',
+              }}
             >
-              <polygon
-                points={`0,0 ${chevronW - 0.6},${heightPx / 2} 0,${heightPx}`}
-                fill={seg.palette.bg}
-              />
+              <polygon points="0,0 7.4,10 0,20" fill={seg.palette.bg} />
               {nextSeg && (
                 <polyline
-                  points={`0,0 ${chevronW - 0.6},${heightPx / 2} 0,${heightPx}`}
+                  points="0,0 7.4,10 0,20"
                   fill="none"
                   stroke={palette.chevronStroke}
                   strokeWidth="1"
