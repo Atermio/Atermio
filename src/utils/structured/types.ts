@@ -165,6 +165,11 @@ export type CellTone = 'default' | 'ok' | 'warn' | 'error' | 'info' | 'muted';
 
 export interface StructuredRow {
   cells: string[];
+  /**
+   * Optional untrimmed-display raw CLI cell text preserved before empty-cell `'—'` normalization
+   * (used by SQL Smart Tables to distinguish `NULL`, empty strings, and display placeholders).
+   */
+  rawCells?: string[];
   /** Optional 0..100 utilization metric rendered as an inline progress bar (e.g. `df` Use% or `free` Mem%). */
   usagePercent?: number;
   /** Semantic row health tone used for status pills & alert highlighting. */
@@ -186,6 +191,8 @@ export interface StructuredOutputData {
   kind: StructuredCardKind;
   headers: string[];
   rows: StructuredRow[];
+  /** Optional table framing format for `sql_table` (`box` = MySQL/SQLite/ClickHouse, `psql` = PostgreSQL/DuckDB). */
+  sqlTableFormat?: 'box' | 'psql';
   /** Optional summary gauge cards (used by `free -h` / `df -h` high-usage alerts). */
   metrics?: StructuredMetricSummary[];
   /** Number of warning/critical rows surfaced in header badge. */

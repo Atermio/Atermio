@@ -61,6 +61,46 @@ export {
 } from './structured/common';
 export { buildStructuredRowActions } from './structured/actions';
 export type { StructuredActionLabelKey, StructuredRowAction } from './structured/actions';
+export {
+  analyzeEditableSqlQuery,
+  buildLastInsertIdProbe,
+  buildSqlMutationPlan,
+  buildSqlSchemaProbeQuery,
+  buildSqlUpdateStatements,
+  classifySqlColumnType,
+  dialectSupportsExplicitTransaction,
+  formatSqlLiteral,
+  formatSqlLiteralTyped,
+  getOriginalSqlCell,
+  getRequiredInsertColumnIndices,
+  getTransactionBeginStatement,
+  isActiveReplCompatibleWithSql,
+  isSqlColumnRequiredForInsert,
+  normalizeSqlDialect,
+  parseLastInsertIdOutput,
+  parseSqlSchemaProbeOutput,
+  quoteSqlIdentifier,
+  quoteSqlTable,
+  refineInsertRollbackStatements,
+  resolvePrimaryKeyHeaderIndices,
+  resolveSqlDialect,
+  splitSqlStatements,
+  suggestSqlKeyColumns,
+} from './structured/sqlEdit';
+export type {
+  SqlCellEdit,
+  SqlCellValue,
+  SqlColumnCategory,
+  SqlColumnSchema,
+  SqlEditBlockReason,
+  SqlEditDialect,
+  SqlEditTargetInfo,
+  SqlInsertRollbackMeta,
+  SqlMutationPlan,
+  SqlTableSchemaMetadata,
+  SqlUpdateBuildResult,
+  SqlUpdateWarning,
+} from './structured/sqlEdit';
 
 /**
  * Pure detector & parser converting high-frequency DevOps & Network Switch command outputs

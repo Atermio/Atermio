@@ -85,4 +85,51 @@ describe('StructuredOutputCard component interactions', () => {
     fireEvent.click(rawBtn);
     expect(onSwitchToRaw).toHaveBeenCalledTimes(1);
   });
+
+  it('navigates across newly added SQL draft row cells into inline edit mode via Tab and Shift+Tab', () => {
+    const raw = [
+      '+----+----------+--------+',
+      '| id | username | status |',
+      '+----+----------+--------+',
+      '|  1 | alice    | active |',
+      '+----+----------+--------+',
+    ].join('\n');
+    const parsed = parseStructuredCommandOutput('SELECT * FROM users;', raw)!;
+
+    render(
+      <StructuredOutputCard
+        data={parsed}
+        command="SELECT * FROM users;"
+        replDialect="mysql"
+        activeReplDialect="mysql"
+        onSwitchToRaw={vi.fn()}
+      />
+    );
+
+    // Enter Edit Mode and add a new draft row
+    fireEvent.click(screen.getByRole('button', { name: /^Edit$/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Add Row/i }));
+
+    // First editable column (`id`) is opened; type value and press Tab -> advances to `username`
+    const firstInput = document.querySelector('tbody input[type="text"]') as HTMLInputElement;
+    expect(firstInput).toBeTruthy();
+    fireEvent.change(firstInput, { target: { value: '101' } });
+    fireEvent.keyDown(firstInput, { key: 'Tab' });
+
+    const secondInput = document.querySelector('tbody input[type="text"]') as HTMLInputElement;
+    expect(secondInput).toBeTruthy();
+    expect(secondInput.value).toBe('');
+    fireEvent.change(secondInput, { target: { value: 'bob' } });
+    fireEvent.keyDown(secondInput, { key: 'Tab' });
+
+    const thirdInput = document.querySelector('tbody input[type="text"]') as HTMLInputElement;
+    expect(thirdInput).toBeTruthy();
+    fireEvent.change(thirdInput, { target: { value: 'enabled' } });
+    fireEvent.keyDown(thirdInput, { key: 'Enter' });
+
+    const preview = screen.getByLabelText(/Generated SQL UPDATE preview/i) as HTMLTextAreaElement;
+    expect(preview.value).toContain(
+      "INSERT INTO `users` (`id`, `username`, `status`) VALUES (101, 'bob', 'enabled');"
+    );
+  });
 });

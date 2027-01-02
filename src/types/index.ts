@@ -105,6 +105,8 @@ export interface Session {
   x11Forwarding?: boolean;
   x11Display?: string;
   x11Mode?: 'embedded' | 'external';
+  /** Per-session override to disable bottom telemetry status bar polling (default false = enabled). */
+  disableTelemetry?: boolean;
 
   active: boolean;
   connectionStatus?: 'connected' | 'connecting' | 'disconnected' | 'error';
@@ -325,6 +327,23 @@ export interface X11ServerStatus {
   external_client_used?: string | null;
 }
 
+export interface CopilotBatchTargetResult {
+  requestId: string;
+  targetId: string;
+  savedId?: string;
+  sessionName: string;
+  sessionType: Session['type'];
+  host?: string;
+  isOpen: boolean;
+  status: 'running' | 'completed' | 'error' | 'cancelled';
+  reply: string;
+  error?: string;
+  commandSteps?: CopilotCommandStep[];
+  toolSteps?: CopilotToolStep[];
+  suggestedCommands?: string[];
+  usedTools?: string[];
+}
+
 export interface CopilotChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -338,6 +357,11 @@ export interface CopilotChatMessage {
   suggestedCommands?: string[];
   proposedFileEdits?: ProposedFileEdit[];
   matchedSkill?: string;
+  /** Optional explicit `@` target badge(s) attached to this turn. */
+  targetSessionId?: string;
+  targetLabels?: string[];
+  /** Per-host isolated batch results when executing across multiple `@` sessions. */
+  batchResults?: CopilotBatchTargetResult[];
 }
 
 export interface AiChatResponse {

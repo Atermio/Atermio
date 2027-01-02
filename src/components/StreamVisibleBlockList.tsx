@@ -26,6 +26,11 @@ import {
   StreamSessionBannerCard,
 } from './StreamCommandMetaCards';
 import { TerminalFlowBlock } from './TerminalFlowBlock';
+import type {
+  SqlBatchExecutionOptions,
+  SqlBatchExecutionResult,
+  SqlSilentProbeResult,
+} from './StructuredOutputCard';
 
 export interface StreamVisibleBlockListProps {
   blocks: StreamBlock[];
@@ -44,6 +49,7 @@ export interface StreamVisibleBlockListProps {
   unifiedAltScreenActive: boolean;
   isAgentActive: boolean;
   isReplIdle: boolean;
+  activeReplDialect?: string;
   isExecuting: boolean;
   isSwitch: boolean;
   isRemoteSwitch: boolean;
@@ -71,6 +77,15 @@ export interface StreamVisibleBlockListProps {
   handleAnalyzeBlockById: (blockId: string) => void;
   handleRunCardCommand: (cmd: string) => void;
   handleFillCardCommand: (cmd: string) => void;
+  handleExecuteReplSql?: (
+    statements: string[],
+    options?: SqlBatchExecutionOptions
+  ) => Promise<SqlBatchExecutionResult>;
+  handleProbeReplSqlSilent?: (statement: string) => Promise<SqlSilentProbeResult>;
+  handleRefreshReplBlockInPlace?: (
+    blockId: string,
+    query: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   handleSubmit: (overrideText?: string, forceAi?: boolean) => Promise<void>;
   executeCommand: (cmd: string, goal: string, triggerReview: boolean) => void;
   setBlocks: React.Dispatch<React.SetStateAction<StreamBlock[]>>;
@@ -98,6 +113,7 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
   unifiedAltScreenActive,
   isAgentActive,
   isReplIdle,
+  activeReplDialect,
   isExecuting,
   isSwitch,
   isRemoteSwitch,
@@ -125,6 +141,9 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
   handleAnalyzeBlockById,
   handleRunCardCommand,
   handleFillCardCommand,
+  handleExecuteReplSql,
+  handleProbeReplSqlSilent,
+  handleRefreshReplBlockInPlace,
   handleSubmit,
   executeCommand,
   setBlocks,
@@ -388,6 +407,18 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
             return null;
           }
           const replMeta = block.data.replMeta;
+          const prevBlock = idx > 0 ? blocks[idx - 1] : null;
+          const isCompletedAiIntermediateStep = Boolean(
+            !showAiProcess &&
+              prevBlock?.type === 'user_prompt' &&
+              prevBlock.data?.isAiExecutedCmd &&
+              block.data.status !== 'running' &&
+              block.data.status !== 'error'
+          );
+          const effectiveCollapsed =
+            block.id in collapsedOutputBlocks
+              ? Boolean(collapsedOutputBlocks[block.id])
+              : isCompletedAiIntermediateStep;
           const hasBlockMatch = Boolean(searchHighlight?.blockMatchCounts[block.id]);
           const isActiveSearchBlock = searchHighlight?.activeBlockId === block.id;
           const blockSearchQuery = hasBlockMatch ? searchHighlight?.query : undefined;
@@ -468,11 +499,17 @@ export const StreamVisibleBlockList: React.FC<StreamVisibleBlockListProps> = ({
                     isSwitch={isSwitch}
                     executionTimeMs={block.data.durationMs}
                     promptPrefix={block.data.promptPrefix || getFormattedPrompt()}
-                    isCollapsed={Boolean(collapsedOutputBlocks[block.id])}
+                    isCollapsed={effectiveCollapsed}
                     onToggleCollapseById={toggleBlockCollapse}
                     onAnalyzeBlockById={isAgentActive ? handleAnalyzeBlockById : undefined}
                     onRunCommand={handleRunCardCommand}
                     onFillCommand={handleFillCardCommand}
+                    replDialect={block.data.replDialect || replMeta?.dialect}
+                    replPagerPartial={Boolean(replMeta?.pagerPartial)}
+                    activeReplDialect={isReplIdle ? activeReplDialect : undefined}
+                    onExecuteSqlStatements={handleExecuteReplSql}
+                    onProbeReplSql={handleProbeReplSqlSilent}
+                    onRefreshReplBlockInPlace={handleRefreshReplBlockInPlace}
                     searchQuery={blockSearchQuery}
                     searchCaseSensitive={blockSearchCase}
                     searchUseRegex={blockSearchRegex}

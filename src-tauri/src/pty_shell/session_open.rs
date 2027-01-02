@@ -10,7 +10,7 @@ use super::bootstrap::build_posix_bootstrap_chunks;
 #[cfg(not(target_os = "windows"))]
 use super::bootstrap::build_posix_hook_script;
 #[cfg(target_os = "windows")]
-use super::bootstrap::build_powershell_bootstrap;
+use super::bootstrap::build_powershell_bootstrap_encoded;
 use super::command_builder::build_unified_ssh_args_and_envs;
 use super::output_clean::build_clean_output;
 use super::protocol::{
@@ -90,11 +90,13 @@ impl UnifiedPtyManager {
                 "-NoExit".to_string(),
                 "-ExecutionPolicy".to_string(),
                 "Bypass".to_string(),
+                "-EncodedCommand".to_string(),
+                build_powershell_bootstrap_encoded(&nonce),
             ],
             ShellKind::PowerShell,
             Vec::<(String, String)>::new(),
             None::<std::path::PathBuf>,
-            true,
+            false,
         );
 
         #[cfg(not(target_os = "windows"))]
@@ -293,11 +295,6 @@ unset _AIT_ORIG_ENV ENV\n\
         // Inject in-memory shell integration bootstrap for PowerShell (or POSIX fallback if temp
         // launch file creation failed); chunked POSIX lines stay strictly below Darwin MAX_CANON=1024.
         if needs_stdin_bootstrap && !default_kind.is_native_osc133() {
-            #[cfg(target_os = "windows")]
-            {
-                let bootstrap = build_powershell_bootstrap(&nonce);
-                sess.write_raw(bootstrap.as_bytes())?;
-            }
             #[cfg(not(target_os = "windows"))]
             {
                 let _ = sess.write_raw(b" stty -echo 2>/dev/null\r");

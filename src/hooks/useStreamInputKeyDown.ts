@@ -9,7 +9,6 @@ import {
 import { replDialectToSubCli } from '../utils/unifiedPty';
 import type { GhostCandidate } from '../utils/commandCorrector';
 import { ignoreNonFatal } from '../utils/errorHandling';
-import { replCompletionCandidates } from '../utils/replSession';
 import type { SlashMenuItem } from './useStreamAutocomplete';
 import type { ReplSessionState } from './useUnifiedPtyEvents';
 
@@ -83,6 +82,7 @@ export interface UseStreamInputKeyDownOptions {
   handleAutoPageAll: () => void;
   handleSwitchHelpPress: () => void;
   handleTabPress: (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
+  handleReplTabPress: (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
   handleSubmit: () => void;
   handleReplCtrlC: () => void;
   handleCancelExecution: (blockId: string) => void;
@@ -167,6 +167,7 @@ export function useStreamInputKeyDown(
     handleAutoPageAll,
     handleSwitchHelpPress,
     handleTabPress,
+    handleReplTabPress,
     handleSubmit,
     handleReplCtrlC,
     handleCancelExecution,
@@ -412,24 +413,8 @@ export function useStreamInputKeyDown(
         return;
       }
       if (isReplIdle && replSessionRef.current) {
-        // Smart REPL: dialect keyword / identifier completion (never host-shell file completion)
-        e.preventDefault();
-        const cands = replCompletionCandidates(input, replSessionRef.current.dialect, replHistoryRef.current);
-        if (cands.length > 0) {
-          const m = input.match(/([\\.\w$@-]*)$/);
-          const token = m ? m[1] : '';
-          let fill = cands[0];
-          if (cands.length > 1) {
-            let prefix = cands[0];
-            for (const c of cands) {
-              let i = 0;
-              while (i < prefix.length && i < c.length && prefix[i].toLowerCase() === c[i].toLowerCase()) i++;
-              prefix = prefix.slice(0, i);
-            }
-            fill = prefix.length > token.length ? prefix : token;
-          }
-          setInput(input.slice(0, input.length - token.length) + fill);
-        }
+        // Smart REPL: live database/table (`database.table`), keyword, and history completion
+        handleReplTabPress(e);
         return;
       }
       handleTabPress(e);

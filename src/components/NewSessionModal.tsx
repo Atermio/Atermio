@@ -181,6 +181,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [webGatewayUrl, setWebGatewayUrl] = useState<string>('');
   const [x11Forwarding, setX11Forwarding] = useState<boolean>(false);
   const [x11Mode, setX11Mode] = useState<'embedded' | 'external'>('embedded');
+  const [disableTelemetry, setDisableTelemetry] = useState<boolean>(false);
   const vvInputRef = useRef<HTMLInputElement>(null);
   const hostInputRef = useRef<HTMLInputElement>(null);
   const userInputRef = useRef<HTMLInputElement>(null);
@@ -361,6 +362,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setWebGatewayUrl(initialData.webGatewayUrl || '');
       setX11Forwarding(initialData.x11Forwarding ?? false);
       setX11Mode(initialData.x11Mode || 'embedded');
+      setDisableTelemetry(initialData.disableTelemetry ?? false);
       setIsCustomName(true);
     } else {
       setStep('select');
@@ -414,6 +416,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       setWebGatewayUrl('');
       setX11Forwarding(false);
       setX11Mode('embedded');
+      setDisableTelemetry(false);
       setName('SSH: 127.0.0.1');
       setIsCustomName(false);
       setGroupId(defaultGroupId || 'default');
@@ -900,6 +903,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             : undefined,
         x11Forwarding: type === 'ssh' ? x11Forwarding : undefined,
         x11Mode: type === 'x11' ? x11Mode : undefined,
+        disableTelemetry: type === 'ssh' || type === 'local' ? disableTelemetry : undefined,
       },
       openImmediately
     );
@@ -1942,6 +1946,24 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                             </div>
                             <p className="text-[11px] text-slate-400 leading-relaxed">
                               {t('x11_forwarding_desc')}
+                            </p>
+                          </div>
+                        </label>
+
+                        <label className="flex items-start gap-2.5 p-3 rounded-lg bg-slate-900/80 border border-slate-800 hover:border-emerald-500/40 cursor-pointer transition-colors">
+                          <input
+                            type="checkbox"
+                            checked={disableTelemetry}
+                            onChange={(e) => setDisableTelemetry(e.target.checked)}
+                            className="mt-0.5 rounded text-indigo-600 focus:ring-0"
+                          />
+                          <div className="space-y-0.5">
+                            <div className="text-xs font-medium text-slate-200 flex items-center gap-1.5">
+                              <Cpu className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>{t('session_disable_telemetry_label')}</span>
+                            </div>
+                            <p className="text-[11px] text-slate-400 leading-relaxed">
+                              {t('session_disable_telemetry_desc')}
                             </p>
                           </div>
                         </label>

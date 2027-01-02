@@ -6,6 +6,11 @@ import { buildJumpHostAuthPayload, buildSshProxyPayload } from '../utils/sshProx
 import { useTheme } from '../utils/theme';
 import { OsBadgeIcon } from './OsBadgeIcon';
 import {
+  isTelemetryEnabled,
+  TELEMETRY_ENABLED_KEY,
+  TELEMETRY_PREFS_UPDATED_EVENT,
+} from '../utils/telemetryPrefs';
+import {
   Cpu,
   Activity,
   HardDrive,
@@ -275,6 +280,37 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
   const onDisconnectedRef = useRef(onSessionDisconnected);
   const hadConnectedOnceRef = useRef<boolean>(false);
   const [metricsDisabledFor2fa, setMetricsDisabledFor2fa] = useState<boolean>(Boolean(session.totpEntryId));
+  const [globalTelemetryEnabled, setGlobalTelemetryEnabled] = useState<boolean>(() =>
+    isTelemetryEnabled()
+  );
+
+  useEffect(() => {
+    const syncTelemetryPref = () => setGlobalTelemetryEnabled(isTelemetryEnabled());
+    const onStorage = (ev: StorageEvent) => {
+      if (!ev.key || ev.key === TELEMETRY_ENABLED_KEY) {
+        syncTelemetryPref();
+      }
+    };
+    window.addEventListener(TELEMETRY_PREFS_UPDATED_EVENT, syncTelemetryPref);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(TELEMETRY_PREFS_UPDATED_EVENT, syncTelemetryPref);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  const telemetryDisabledByUser = !globalTelemetryEnabled || Boolean(session.disableTelemetry);
+
+  // When telemetry is disabled mid-session, tear down any background SSH monitor without disturbing the interactive shell
+  useEffect(() => {
+    if (!telemetryDisabledByUser) return;
+    setMetrics(null);
+    setCpuHistory([]);
+    setFetchError(null);
+    if (session.type === 'ssh') {
+      invoke('stop_session_telemetry_only', { sessionId: session.id }).catch(() => {});
+    }
+  }, [telemetryDisabledByUser, session.id, session.type]);
 
   useEffect(() => {
     sessionRef.current = session;
@@ -404,6 +440,7 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
     // Disable background system metrics polling for network switches (telnet / switch SSH),
     // serial connections, 2FA-protected SSH hosts, and ephemeral JumpServer token sessions.
     if (
+      telemetryDisabledByUser ||
       session.type === 'telnet' ||
       session.type === 'serial' ||
       isSwitchMetrics ||
@@ -430,10 +467,11 @@ export const RemoteStatusBar: React.FC<RemoteStatusBarProps> = ({
       clearTimeout(startTimer);
       if (interval) clearInterval(interval);
     };
-  }, [session.id, session.type, session.host, session.user, session.connectionStatus, session.connectNonce, session.totpEntryId, runtimeUser, runtimePassword, reconnectTrigger, fetchMetrics, isSwitchMetrics, metricsDisabledFor2fa]);
+  }, [session.id, session.type, session.host, session.user, session.connectionStatus, session.connectNonce, session.totpEntryId, runtimeUser, runtimePassword, reconnectTrigger, fetchMetrics, isSwitchMetrics, metricsDisabledFor2fa, telemetryDisabledByUser]);
 
-  // Completely disable bottom status bar for switch (telnet / switch SSH), serial, 2FA, and ephemeral JumpServer SSH hosts
+  // Completely disable bottom status bar when disabled by user/session, or for switch / serial / 2FA / ephemeral JumpServer SSH hosts
   if (
+    telemetryDisabledByUser ||
     session.type === 'telnet' ||
     session.type === 'serial' ||
     metrics?.os_name === 'Network Switch CLI' ||

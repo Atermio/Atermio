@@ -2653,6 +2653,15 @@ async fn get_session_system_metrics(
 }
 
 #[tauri::command]
+async fn stop_session_telemetry_only(session_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        remote::stop_session_telemetry_only(&session_id);
+    })
+    .await
+    .map_err(|e| format!("Stop telemetry error: {}", e))
+}
+
+#[tauri::command]
 async fn unified_pty_open_local(
     app: AppHandle,
     state: State<'_, UnifiedPtyManager>,
@@ -3654,6 +3663,7 @@ pub fn run() {
             connect_serial_session,
             execute_session_command,
             get_session_system_metrics,
+            stop_session_telemetry_only,
             stop_session_monitor,
             reconnect_ssh_session,
             reap_ssh_background_jobs,

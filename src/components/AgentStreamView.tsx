@@ -32,7 +32,12 @@ import {
   replDialectToSubCli,
   replDialectLabel,
 } from '../utils/unifiedPty';
-import { recordReplHistory } from '../utils/replSession';
+import {
+  createEmptyReplSchemaCatalog,
+  harvestReplCatalogFromOutput,
+  recordReplHistory,
+  type ReplSchemaCatalog,
+} from '../utils/replSession';
 import { RemoteStatusBar } from './RemoteStatusBar';
 import { PinnedSnippetsBar } from './PinnedSnippetsBar';
 import { isAutoLogEnabled, isAutoLogAiEnabled, appendSessionLog } from '../utils/logging';
@@ -327,6 +332,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   replSessionRef.current = replSession;
   const replHistoryRef = useRef<string[]>([]);
   const replHistoryIndexRef = useRef<number>(-1);
+  const replCatalogRef = useRef<ReplSchemaCatalog>(createEmptyReplSchemaCatalog());
+  const probeReplSqlSilentRef = useRef<
+    (statement: string) => Promise<{ ok: boolean; stdout: string; error?: string }>
+  >(async () => ({ ok: false, stdout: '', error: 'Not ready' }));
   // Unverified POSIX shell prompt detected (e.g. after telnet login): offer one-click smart blocks
   const [shellOfferPrompt, setShellOfferPrompt] = useState<string | null>(null);
   // Last visible frame of the raw canvas (TUI exit summary card) and canvas-time notices for the AI Dock
@@ -1517,7 +1526,19 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
         const merged: string[] = [];
         for (const item of [...nativeHist, ...historyRef.current]) {
           const trimmed = item.trim();
-          if (!trimmed) continue;
+          if (
+            !trimmed ||
+            trimmed.includes('__ATERMIO_') ||
+            trimmed.includes('__AITM_') ||
+            trimmed.includes('_ahb=') ||
+            trimmed.includes('unset _ahb') ||
+            trimmed.includes('$__ait_u8') ||
+            trimmed.includes('$global:__ait_tok') ||
+            trimmed.includes('/tmp/.ait_r_') ||
+            trimmed.includes('/tmp/.ait_z_')
+          ) {
+            continue;
+          }
           if (merged.length === 0 || merged[merged.length - 1] !== trimmed) {
             merged.push(trimmed);
           }
@@ -3202,29 +3223,45 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       } catch (nonFatalErr) { reportNonFatalError('AgentStreamView', nonFatalErr); }
     }
 
-    // Collect recent command history and outputs according to configured AI context budget
+    // Collect recent command history and outputs according to configured AI context budget.
+    // Older AI-executed probe steps (outside the newest 6 outputs) are compressed more tightly so
+    // long multi-step Agent runs never drown out user commands or the latest errors.
     const recentHistory: string[] = [];
     const relevantBlocks = blocks
       .filter((b) => b.type === 'command_output' || b.type === 'user_prompt')
       .slice(-budget.maxBlocks);
 
+    const outputIndices = relevantBlocks
+      .map((b, i) => (b.type === 'command_output' ? i : -1))
+      .filter((i) => i >= 0);
+    const recentOutputCutoff =
+      outputIndices.length > 6 ? outputIndices[outputIndices.length - 6] : -1;
+
     let pendingPrompt = '';
     let pendingPrefix = '';
-    for (const b of relevantBlocks) {
+    let pendingIsAiStep = false;
+    for (let bi = 0; bi < relevantBlocks.length; bi++) {
+      const b = relevantBlocks[bi];
       if (b.type === 'user_prompt') {
         if (!b.data.isWelcome && !b.data.isAiIntent) {
           pendingPrompt = b.data.promptText || '';
           pendingPrefix = b.data.replStatement ? (b.data.promptPrefix || '').trim() : '';
+          pendingIsAiStep = Boolean(b.data.isAiExecutedCmd);
         }
       } else if (b.type === 'command_output') {
         const cmd = b.data.command || pendingPrompt;
         const rawOut = (b.data.output || '').trim();
-        const displayOut = truncateBlockOutput(rawOut, budget.maxCharsPerBlock);
+        const isOlderAiProbe = pendingIsAiStep && recentOutputCutoff >= 0 && bi < recentOutputCutoff;
+        const blockCharCap = isOlderAiProbe
+          ? Math.min(360, budget.maxCharsPerBlock)
+          : budget.maxCharsPerBlock;
+        const displayOut = truncateBlockOutput(rawOut, blockCharCap);
         if (cmd || displayOut) {
           recentHistory.push(`${pendingPrefix || '$'} ${cmd}\n${displayOut || '(no output)'}`);
         }
         pendingPrompt = '';
         pendingPrefix = '';
+        pendingIsAiStep = false;
       }
     }
 
@@ -3234,6 +3271,18 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
 
     return truncateTerminalContextTail(parts.join('\n\n'), budget.totalMaxChars);
   }, [aiConfig, remoteHostname, currentCwd, blocks, replSession, t]);
+
+  // Soft memory cap for long-running sessions: trim oldest blocks when idle past 1,600 blocks
+  // while preserving any initial session banner so WebView RAM stays bounded over 24h runs.
+  useEffect(() => {
+    if (blocks.length <= 1600 || isExecuting || isAiThinking || isAiReviewing) return;
+    setBlocks((prev) => {
+      if (prev.length <= 1600) return prev;
+      const firstBanner = prev[0]?.type === 'command_output' && prev[0]?.data?.bannerInfo ? prev[0] : null;
+      const tail = prev.slice(-1200);
+      return firstBanner && tail[0]?.id !== firstBanner.id ? [firstBanner, ...tail] : tail;
+    });
+  }, [blocks.length, isExecuting, isAiThinking, isAiReviewing]);
 
   // Publish live terminal context snapshot for the AI Copilot Drawer & multi-pane diffing (debounced to avoid 60fps parent re-renders)
   useEffect(() => {
@@ -3608,6 +3657,14 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
             }
           : prev
       );
+      if (!res.cancelled && !res.error_line && res.stdout) {
+        replCatalogRef.current = harvestReplCatalogFromOutput(
+          replCatalogRef.current,
+          replNow.dialect,
+          stmt,
+          res.stdout
+        );
+      }
       if (isAutoLogEnabled()) {
         const logText = `[${new Date().toLocaleTimeString()}] ${promptPrefix} ${stmt}\n${res.stdout_plain}\n`;
         appendSessionLog(session.id, session.name || session.host || session.type, session.host, logText).catch(ignoreNonFatal('AgentStreamView'));
@@ -5881,9 +5938,15 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setGlobalApprovalMode(mode);
   };
 
+  // Reset cached SQL REPL schema catalog whenever the active REPL process changes or exits
+  useEffect(() => {
+    replCatalogRef.current = createEmptyReplSchemaCatalog();
+  }, [replSession?.outerExecId, replSession?.dialect]);
+
   // Tab completion & network switch `?` help probing
   const {
     handleTabPress,
+    handleReplTabPress,
     applyCandidateSelection,
     commitTabCandidate,
     findVerticalCandidateIndex,
@@ -5920,6 +5983,10 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     setIsInputFocused,
     getFormattedPrompt,
     scrollToBottom,
+    replSessionRef,
+    replHistoryRef,
+    replCatalogRef,
+    probeReplSqlSilentRef,
   });
 
   // Keyboard shortcuts handling (extracted to `useStreamInputKeyDown`)
@@ -5991,6 +6058,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     handleAutoPageAll,
     handleSwitchHelpPress,
     handleTabPress,
+    handleReplTabPress,
     handleSubmit,
     handleReplCtrlC,
     handleCancelExecution,
@@ -6299,6 +6367,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
     scrollContainerRef,
     scrollToBottom,
     syncLastScrollTop,
+    showAiProcess,
   });
 
   const handleReturnFocusFromSearch = useCallback(() => {
@@ -6331,6 +6400,231 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
   }, []);
 
   handleSubmitRef.current = handleSubmit;
+
+  const executeReplStatementRef = useRef(executeReplStatement);
+  executeReplStatementRef.current = executeReplStatement;
+
+  const handleExecuteReplSql = useCallback(
+    async (
+      statements: string[],
+      options?: {
+        wrapTransaction?: boolean;
+        dialect?: string;
+        lastInsertIdProbe?: { query: string; allowInsideTx: boolean } | null;
+      }
+    ): Promise<{
+      ok: boolean;
+      executedCount: number;
+      rolledBack?: boolean;
+      error?: string;
+      capturedInsertIdOutputs?: string[];
+    }> => {
+      const replNow = replSessionRef.current;
+      if (!replNow || replNow.mode !== 'blocks' || replNow.runningExecId) {
+        return { ok: false, executedCount: 0, error: 'REPL session is not idle' };
+      }
+
+      const cleaned = statements.map((s) => s.trim()).filter(Boolean);
+      if (cleaned.length === 0) {
+        return { ok: true, executedCount: 0 };
+      }
+
+      const wantsTx = Boolean(options?.wrapTransaction);
+      // Avoid double-wrapping if the user's edited SQL script already starts with BEGIN and ends with COMMIT
+      let innerStmts = cleaned;
+      if (
+        wantsTx &&
+        innerStmts.length >= 2 &&
+        /^BEGIN(?:\s+TRANSACTION)?\s*;?$/i.test(innerStmts[0]) &&
+        /^COMMIT(?:\s+TRANSACTION)?\s*;?$/i.test(innerStmts[innerStmts.length - 1])
+      ) {
+        innerStmts = innerStmts.slice(1, -1);
+      }
+
+      let txOpened = false;
+      if (wantsTx) {
+        const beginStmt =
+          options?.dialect === 'sqlserver' ? 'BEGIN TRANSACTION;' : 'BEGIN;';
+        const beginRes = await executeReplStatementRef.current(
+          beginStmt,
+          beginStmt,
+          false,
+          'user'
+        );
+        if (!beginRes || beginRes.cancelled || beginRes.error_line) {
+          return {
+            ok: false,
+            executedCount: 0,
+            error: beginRes?.error_line || 'Failed to start transaction',
+          };
+        }
+        txOpened = true;
+      }
+
+      const tryRollback = async (): Promise<boolean> => {
+        if (!txOpened) return false;
+        const rbRes = await executeReplStatementRef.current(
+          'ROLLBACK;',
+          'ROLLBACK;',
+          false,
+          'user'
+        );
+        return Boolean(rbRes && !rbRes.cancelled && !rbRes.error_line);
+      };
+
+      const capturedInsertIdOutputs: string[] = [];
+      let executedCount = 0;
+      for (const stmt of innerStmts) {
+        const res = await executeReplStatementRef.current(stmt, stmt, false, 'user');
+        if (!res) {
+          const rolledBack = await tryRollback();
+          return { ok: false, executedCount, rolledBack, error: 'REPL execution unavailable' };
+        }
+        if (res.cancelled) {
+          const rolledBack = await tryRollback();
+          return { ok: false, executedCount, rolledBack, error: 'Cancelled' };
+        }
+        if (res.error_line) {
+          const rolledBack = await tryRollback();
+          return { ok: false, executedCount, rolledBack, error: res.error_line };
+        }
+        executedCount++;
+
+        // Silently capture exact auto-increment ID after each INSERT when supported safely
+        if (
+          /^INSERT\b/i.test(stmt) &&
+          options?.lastInsertIdProbe &&
+          (!txOpened || options.lastInsertIdProbe.allowInsideTx)
+        ) {
+          const probeRes = await probeReplSqlSilentRef.current(options.lastInsertIdProbe.query);
+          capturedInsertIdOutputs.push(probeRes.ok ? probeRes.stdout : '');
+        }
+      }
+
+      if (txOpened) {
+        const commitRes = await executeReplStatementRef.current(
+          'COMMIT;',
+          'COMMIT;',
+          false,
+          'user'
+        );
+        if (!commitRes || commitRes.cancelled || commitRes.error_line) {
+          const rolledBack = await tryRollback();
+          return {
+            ok: false,
+            executedCount,
+            rolledBack,
+            error: commitRes?.error_line || 'Failed to commit transaction',
+          };
+        }
+      }
+
+      // For dialects whose ID lookup must run outside an open transaction (e.g. PostgreSQL `lastval()`),
+      // capture once after COMMIT when a single INSERT executed inside a transaction
+      if (
+        txOpened &&
+        options?.lastInsertIdProbe &&
+        !options.lastInsertIdProbe.allowInsideTx &&
+        innerStmts.filter((s) => /^INSERT\b/i.test(s)).length === 1
+      ) {
+        const probeRes = await probeReplSqlSilentRef.current(options.lastInsertIdProbe.query);
+        capturedInsertIdOutputs.push(probeRes.ok ? probeRes.stdout : '');
+      }
+
+      return { ok: true, executedCount, capturedInsertIdOutputs };
+    },
+    []
+  );
+
+  const handleProbeReplSqlSilent = useCallback(
+    async (statement: string): Promise<{ ok: boolean; stdout: string; error?: string }> => {
+      const replNow = replSessionRef.current;
+      if (!replNow || replNow.mode !== 'blocks' || replNow.runningExecId) {
+        return { ok: false, stdout: '', error: 'REPL session is not idle' };
+      }
+      const stmt = statement.trim();
+      if (!stmt) return { ok: false, stdout: '', error: 'Empty probe query' };
+      const execId = `repl-probe-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      try {
+        const res = await invoke<ReplStatementResult>('unified_pty_repl_execute', {
+          sessionId: session.id,
+          executionId: execId,
+          statement: stmt,
+          origin: 'user',
+        });
+        if (res.cancelled || res.error_line) {
+          return {
+            ok: false,
+            stdout: res.stdout || '',
+            error: res.error_line || 'Probe cancelled',
+          };
+        }
+        return { ok: true, stdout: res.stdout || '' };
+      } catch (err) {
+        return {
+          ok: false,
+          stdout: '',
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    [session.id]
+  );
+  probeReplSqlSilentRef.current = handleProbeReplSqlSilent;
+
+  const handleRefreshReplBlockInPlace = useCallback(
+    async (blockId: string, query: string): Promise<{ ok: boolean; error?: string }> => {
+      const replNow = replSessionRef.current;
+      if (!replNow || replNow.mode !== 'blocks' || replNow.runningExecId) {
+        return { ok: false, error: 'REPL session is not idle' };
+      }
+      const stmt = query.trim();
+      if (!stmt) return { ok: false, error: 'Empty refresh query' };
+      const execId = `repl-refresh-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      try {
+        const res = await invoke<ReplStatementResult>('unified_pty_repl_execute', {
+          sessionId: session.id,
+          executionId: execId,
+          statement: stmt,
+          origin: 'user',
+        });
+        if (res.cancelled || res.error_line) {
+          return { ok: false, error: res.error_line || 'Refresh cancelled' };
+        }
+        setBlocks((prev) =>
+          prev.map((b) =>
+            b.id === blockId && b.type === 'command_output'
+              ? {
+                  ...b,
+                  data: {
+                    ...b.data,
+                    output: res.stdout,
+                    status: 'success',
+                    durationMs: res.duration_ms,
+                    executionTimeMs: res.duration_ms,
+                    replMeta: {
+                      rows: res.rows ?? null,
+                      elapsed: res.elapsed ?? null,
+                      errorLine: res.error_line ?? null,
+                      pagerPartial: res.pager_partial,
+                      continuation: res.continuation,
+                      dialect: res.dialect,
+                    },
+                  },
+                }
+              : b
+          )
+        );
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    [session.id, setBlocks]
+  );
 
   const handleRunCardCommand = useCallback(
     (cmd: string) => {
@@ -6740,6 +7034,7 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           unifiedAltScreenActive={unifiedAltScreen.active}
           isAgentActive={isAgentActive}
           isReplIdle={isReplIdle}
+          activeReplDialect={isReplIdle ? replSession?.dialect : undefined}
           isExecuting={isExecuting}
           isSwitch={isSwitch}
           isRemoteSwitch={isRemoteSwitch}
@@ -6767,6 +7062,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
           handleAnalyzeBlockById={handleAnalyzeBlockById}
           handleRunCardCommand={handleRunCardCommand}
           handleFillCardCommand={handleFillCardCommand}
+          handleExecuteReplSql={handleExecuteReplSql}
+          handleProbeReplSqlSilent={handleProbeReplSqlSilent}
+          handleRefreshReplBlockInPlace={handleRefreshReplBlockInPlace}
           handleSubmit={handleSubmit}
           executeCommand={executeCommand}
           setBlocks={setBlocks}

@@ -12,6 +12,7 @@ interface UseBlockDisplayStateOptions {
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   scrollToBottom: (force?: boolean) => void;
   syncLastScrollTop: (top: number) => void;
+  showAiProcess?: boolean;
 }
 
 /**
@@ -19,7 +20,14 @@ interface UseBlockDisplayStateOptions {
  * per-block and batch output folding, and O(1) trailing block-type index tracking.
  */
 export function useBlockDisplayState(opts: UseBlockDisplayStateOptions) {
-  const { blocks, setBlocks, scrollContainerRef, scrollToBottom, syncLastScrollTop } = opts;
+  const {
+    blocks,
+    setBlocks,
+    scrollContainerRef,
+    scrollToBottom,
+    syncLastScrollTop,
+    showAiProcess = true,
+  } = opts;
 
   const [collapsedOutputBlocks, setCollapsedOutputBlocks] = useState<Record<string, boolean>>({});
   const [visibleBlockLimit, setVisibleBlockLimit] = useState<number>(DEFAULT_VISIBLE_BLOCKS);
@@ -89,12 +97,33 @@ export function useBlockDisplayState(opts: UseBlockDisplayStateOptions) {
     foldableOutputBlockIds.length > 0 && collapsedFoldableCount === foldableOutputBlockIds.length;
   const hasCollapsedOutputs = collapsedFoldableCount > 0;
 
-  const toggleBlockCollapse = useCallback((blockId: string) => {
-    setCollapsedOutputBlocks((prev) => ({
-      ...prev,
-      [blockId]: !prev[blockId],
-    }));
-  }, []);
+  const toggleBlockCollapse = useCallback(
+    (blockId: string) => {
+      setCollapsedOutputBlocks((prev) => {
+        if (blockId in prev) {
+          return { ...prev, [blockId]: !prev[blockId] };
+        }
+        // Respect implicit auto-folding of completed AI intermediate steps when `showAiProcess` is false
+        let implicitCollapsed = false;
+        if (!showAiProcess) {
+          const idx = blocks.findIndex((b) => b && b.id === blockId);
+          if (idx > 0) {
+            const cur = blocks[idx];
+            const prevBlk = blocks[idx - 1];
+            implicitCollapsed = Boolean(
+              cur?.type === 'command_output' &&
+                cur.data?.status !== 'running' &&
+                cur.data?.status !== 'error' &&
+                prevBlk?.type === 'user_prompt' &&
+                prevBlk.data?.isAiExecutedCmd
+            );
+          }
+        }
+        return { ...prev, [blockId]: !implicitCollapsed };
+      });
+    },
+    [blocks, showAiProcess]
+  );
 
   const handleCollapseAllOutputs = useCallback(() => {
     setCollapsedOutputBlocks((prev) => {

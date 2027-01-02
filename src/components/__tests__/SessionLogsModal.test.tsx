@@ -112,4 +112,46 @@ describe('SessionLogsModal', () => {
     });
     expect(screen.queryByText('ssh_10_0_2_200_2026-12-06.log')).toBeNull();
   });
+
+  it('renders AI review Markdown tables in Markdown mode and switches cleanly to Raw Log mode', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'list_session_logs' || cmd === 'list_all_session_logs') {
+        return Promise.resolve([
+          {
+            name: 'ssh_ai_review.log',
+            path: 'C:/Atermio/logs/ssh_ai_review.log',
+            size: 1024,
+            modified: 1796550000,
+          },
+        ]);
+      }
+      if (cmd === 'read_session_log_content') {
+        return Promise.resolve(
+          [
+            '[09:12:34] [AI REVIEW] (GOAL MET | Step 1/30)',
+            'Summary: Disk usage is healthy.',
+            'Details Table:',
+            '| Mount | Usage |',
+            '| --- | --- |',
+            '| / | 24% |',
+          ].join('\n')
+        );
+      }
+      if (cmd === 'list_recordings') return Promise.resolve([]);
+      if (cmd === 'get_default_log_dir') return Promise.resolve('C:/Atermio/logs');
+      return Promise.resolve(null);
+    });
+
+    render(<SessionLogsModal session={demoSession} isOpen={true} onClose={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByRole('table')).toBeTruthy();
+      expect(screen.getByText(/Disk usage is healthy\./)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByText(t('log_view_raw')));
+    await waitFor(() => {
+      expect(screen.queryByRole('table')).toBeNull();
+      expect(screen.getByText(/Details Table:/)).toBeTruthy();
+    });
+  });
 });

@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { RemoteStatusBar } from '../RemoteStatusBar';
+import { setTelemetryEnabled } from '../../utils/telemetryPrefs';
 import { setLanguage } from '../../utils/i18n';
 import type { Session } from '../../types';
 
@@ -236,5 +237,25 @@ describe('RemoteStatusBar bilingual i18n and metrics popovers', () => {
       { timeout: 2500 }
     );
     expect(remounted.container.querySelector('[data-metric="net-download"]')?.textContent).toBe('9.8 MB/s');
+  });
+
+  it('respects both per-session disableTelemetry and the global telemetry toggle (enabled by default)', async () => {
+    // Per-session override skips polling and renders nothing
+    const perHost = render(
+      <RemoteStatusBar session={{ ...SSH_SESSION, disableTelemetry: true }} />
+    );
+    expect(perHost.container.innerHTML).toBe('');
+    expect(invokeMock).not.toHaveBeenCalledWith('get_session_system_metrics', expect.anything());
+    perHost.unmount();
+
+    // Global toggle OFF hides bar and requests backend telemetry stop
+    setTelemetryEnabled(false);
+    const globalOff = render(<RemoteStatusBar session={SSH_SESSION} />);
+    expect(globalOff.container.innerHTML).toBe('');
+    expect(invokeMock).toHaveBeenCalledWith('stop_session_telemetry_only', {
+      sessionId: SSH_SESSION.id,
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith('get_session_system_metrics', expect.anything());
+    setTelemetryEnabled(true);
   });
 });

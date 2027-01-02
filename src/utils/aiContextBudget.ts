@@ -163,3 +163,105 @@ export function truncateTerminalContextTail(text: string, maxChars: number): str
   const tailBudget = Math.max(200, limit - prefix.length);
   return `${prefix}${text.slice(-tailBudget)}`;
 }
+
+export interface CompactableChatMessage {
+  role: string;
+  content: string;
+  attachments?: unknown[];
+}
+
+/** Strips verbose fenced code blocks and condenses whitespace for compact conversation digests. */
+function summarizeTurnSnippet(content: string, maxLen = 180): string {
+  const noFences = (content || '')
+    .replace(/```[\s\S]*?```/g, '[code block]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (noFences.length <= maxLen) return noFences;
+  return `${noFences.slice(0, Math.max(20, maxLen - 1)).trimEnd()}…`;
+}
+
+/**
+ * Builds a concise human- & LLM-readable digest of older Copilot turns for automatic or manual
+ * conversation compaction so long debugging sessions stay within model context limits.
+ */
+export function buildCompactCopilotDigestText(
+  earlierMessages: Array<{ role: string; content: string }>,
+  lang?: string
+): string {
+  const isZh = (lang || '').toLowerCase().startsWith('zh');
+  const header = isZh
+    ? `[已压缩早期 ${earlierMessages.length} 条对话摘要]`
+    : `[Compacted summary of ${earlierMessages.length} earlier conversation turn(s)]`;
+  const lines: string[] = [header];
+  let total = header.length;
+  const maxDigestChars = 3_200;
+
+  for (const m of earlierMessages) {
+    const tag = m.role === 'user' ? (isZh ? '用户' : 'User') : 'AI';
+    const line = `- ${tag}: ${summarizeTurnSnippet(m.content, 160)}`;
+    if (total + line.length + 1 > maxDigestChars) {
+      lines.push(isZh ? '- ...(更早记录已省略)' : '- ...(older turns omitted)');
+      break;
+    }
+    lines.push(line);
+    total += line.length + 1;
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Automatically compacts long Copilot multi-turn API history when message count or total size
+ * exceeds safe thresholds, keeping the most recent turns verbatim while summarizing earlier turns.
+ */
+export function compactCopilotApiHistory<T extends CompactableChatMessage>(
+  messages: T[],
+  options?: {
+    maxMessages?: number;
+    keepRecent?: number;
+    maxTotalChars?: number;
+    lang?: string;
+  }
+): { messages: T[]; compactedCount: number } {
+  const maxMessages = options?.maxMessages ?? 16;
+  const keepRecent = Math.max(2, Math.min(options?.keepRecent ?? 8, maxMessages - 1));
+  const maxTotalChars = options?.maxTotalChars ?? 28_000;
+
+  const totalChars = messages.reduce((sum, m) => sum + (m.content?.length || 0), 0);
+  if (messages.length <= maxMessages && totalChars <= maxTotalChars) {
+    return { messages, compactedCount: 0 };
+  }
+
+  if (messages.length <= keepRecent) {
+    // Few messages, but very large single messages -> trim older ones while keeping latest intact
+    const trimmed = messages.map((m, idx) => {
+      if (idx === messages.length - 1 || (m.content?.length || 0) <= 6_000) return m;
+      return {
+        ...m,
+        content: truncateBlockOutput(m.content, 6_000),
+      };
+    });
+    return { messages: trimmed, compactedCount: 0 };
+  }
+
+  const splitIdx = messages.length - keepRecent;
+  const earlier = messages.slice(0, splitIdx);
+  const recent = messages.slice(splitIdx).map((m, idx, arr) => {
+    // Keep the newest 2 turns untouched; cap unusually huge intermediate recent replies
+    if (idx >= arr.length - 2 || (m.content?.length || 0) <= 8_000) return m;
+    return {
+      ...m,
+      content: truncateBlockOutput(m.content, 8_000),
+    };
+  });
+
+  const digestMessage = {
+    role: 'assistant',
+    content: buildCompactCopilotDigestText(earlier, options?.lang),
+  } as T;
+
+  return {
+    messages: [digestMessage, ...recent],
+    compactedCount: earlier.length,
+  };
+}

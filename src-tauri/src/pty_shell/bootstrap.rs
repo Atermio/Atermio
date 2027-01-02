@@ -35,6 +35,20 @@ function global:prompt {{ $__ok = $?; $__ec = if ($null -ne $global:LASTEXITCODE
     )
 }
 
+/// Encodes `build_powershell_bootstrap` as UTF-16LE Base64 for `powershell.exe -EncodedCommand`.
+/// Running via `-EncodedCommand` executes before interactive PSReadLine input begins, preventing
+/// the bootstrap line from ever being written into `ConsoleHost_history.txt`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn build_powershell_bootstrap_encoded(nonce: &str) -> String {
+    let raw = build_powershell_bootstrap(nonce);
+    let script = raw.trim_end_matches('\r');
+    let mut utf16le = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(utf16le)
+}
+
 /// Builds the core POSIX shell integration script (pure in-memory, zero dotfiles modified).
 /// Always prioritizes `id -un` over `$USER` so non-login `su` accurately reports `root`.
 /// Caches static per-shell metadata (`hostname`, `id -un`, OS, kernel) once at boot so every
@@ -92,6 +106,7 @@ else [ "$PS1" ]&&_ap=$PS1&&PS1=;_at=$_ap;case $_ap in *'"'*|*'\');;*) eval "_at=
             r#"if [ "${{BASH_VERSION:-}}" ];then
 _ak=bash
 HISTCONTROL=${{HISTCONTROL:+$HISTCONTROL:}}ignorespace
+_ahc=0;while [ $_ahc -lt 12 ];do _ahc=$((_ahc+1));_ahl=$(history 1 2>/dev/null);case $_ahl in *_ahb*|*'stty -echo 2>/dev/null'*) _ahn=${{_ahl#"${{_ahl%%[! ]*}}"}};_ahn=${{_ahn%% *}};case $_ahn in ''|*[!0-9]*) break;;esac;history -d "$_ahn" 2>/dev/null||break;;*) break;;esac;done;unset _ahc _ahl _ahn
 {bpc_save}unset PROMPT_COMMAND;PS1=;PS2=;PROMPT_COMMAND=__ait_emit_d
 case $BASH_VERSION in
 [5-9].*|[1-9]?.*|4.[4-9].*) _ax=1;shopt -s promptvars;PS0='\n__AITM_{n}_C_${{__ait_c_next}}__\n';;

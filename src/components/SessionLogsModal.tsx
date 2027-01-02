@@ -13,11 +13,15 @@ import {
   Video,
   PanelLeftClose,
   PanelLeftOpen,
+  BookOpen,
+  Terminal,
 } from 'lucide-react';
 import { AiConfig, RecordingMeta, SavedSession, Session } from '../types';
 import { useI18n } from '../utils/i18n';
 import { useTheme } from '../utils/theme';
 import { renderTerminalColorizedOutput } from '../utils/terminalColorizer';
+import { formatSessionLogForMarkdown } from '../utils/aiLogFormatter';
+import { MarkdownRenderer } from './MarkdownRenderer';
 import { SessionReplayPlayer } from './SessionReplayPlayer';
 import { formatDurationHms } from '../utils/domRecorder';
 import {
@@ -61,15 +65,42 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
   const [activeLogDir, setActiveLogDir] = useState<string>('');
   const [filterMode, setFilterMode] = useState<'current' | 'all'>('current');
   const [showRecList, setShowRecList] = useState<boolean>(true);
+  const [logRenderMode, setLogRenderMode] = useState<'markdown' | 'raw'>(() => {
+    try {
+      const saved = localStorage.getItem('atermio_session_log_view_mode');
+      return saved === 'raw' ? 'raw' : 'markdown';
+    } catch {
+      return 'markdown';
+    }
+  });
+
+  const handleSetLogRenderMode = (mode: 'markdown' | 'raw') => {
+    setLogRenderMode(mode);
+    try {
+      localStorage.setItem('atermio_session_log_view_mode', mode);
+    } catch {
+      // Ignore storage errors in restricted environments
+    }
+  };
 
   const renderedLogContent = useMemo(() => {
-    if (!logContent) return null;
+    if (!logContent || logRenderMode !== 'raw') return null;
     // Cap rich colorization at 2500 lines to keep massive audit logs snappy
     if (logContent.length > 250_000) {
       return logContent;
     }
     return renderTerminalColorizedOutput(logContent, false, undefined, undefined, theme);
-  }, [logContent, theme]);
+  }, [logContent, logRenderMode, theme]);
+
+  const markdownLogContent = useMemo(() => {
+    if (!logContent || logRenderMode !== 'markdown') return '';
+    // Cap Markdown rendering for ultra-large logs to preserve smooth scrolling
+    const slice =
+      logContent.length > 180_000
+        ? `${logContent.slice(0, 180_000)}\n\n...`
+        : logContent;
+    return formatSessionLogForMarkdown(slice);
+  }, [logContent, logRenderMode]);
 
   const autoLogging = isAutoLogEnabled();
 
@@ -539,6 +570,34 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2">
+                    <div className="bg-[#060a14] p-0.5 rounded-lg border border-slate-700/80 inline-flex items-center text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => handleSetLogRenderMode('markdown')}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                          logRenderMode === 'markdown'
+                            ? 'bg-indigo-600 text-white font-medium'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                        title={t('log_view_markdown_tip')}
+                      >
+                        <BookOpen className="w-3 h-3 shrink-0" />
+                        <span>{t('log_view_markdown')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSetLogRenderMode('raw')}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                          logRenderMode === 'raw'
+                            ? 'bg-indigo-600 text-white font-medium'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                        title={t('log_view_raw_tip')}
+                      >
+                        <Terminal className="w-3 h-3 shrink-0" />
+                        <span>{t('log_view_raw')}</span>
+                      </button>
+                    </div>
                     <button
                       onClick={handleCopy}
                       className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer"
@@ -558,9 +617,47 @@ export const SessionLogsModal: React.FC<SessionLogsModalProps> = ({
                   </div>
                 </div>
 
-                <div className="flex-1 overflow-y-auto p-4 font-mono text-xs text-slate-200 whitespace-pre-wrap break-all custom-scrollbar leading-relaxed selection:bg-indigo-500 selection:text-white">
-                  {renderedLogContent || <span className="text-slate-600">{t('log_empty_content')}</span>}
-                </div>
+                {logRenderMode === 'markdown' ? (
+                  <div className="flex-1 overflow-y-auto p-5 text-xs text-slate-200 custom-scrollbar leading-relaxed selection:bg-indigo-500 selection:text-white">
+                    {markdownLogContent ? (
+                      <MarkdownRenderer
+                        content={markdownLogContent}
+                        renderCodeBlock={(codeBody, langTag, blockIdx) => {
+                          if (langTag === 'text' || langTag === 'log') {
+                            return (
+                              <div
+                                key={`log-term-${blockIdx}`}
+                                className="my-2 rounded-lg border border-slate-800/90 bg-[#050912] px-3 py-2 font-mono text-xs whitespace-pre-wrap break-all overflow-x-auto"
+                              >
+                                {renderTerminalColorizedOutput(
+                                  codeBody,
+                                  false,
+                                  undefined,
+                                  undefined,
+                                  theme
+                                )}
+                              </div>
+                            );
+                          }
+                          return (
+                            <pre
+                              key={`log-code-${blockIdx}`}
+                              className="my-2 rounded-lg border border-slate-800/90 bg-[#050912] px-3 py-2 font-mono text-[11px] text-cyan-200 overflow-x-auto"
+                            >
+                              <code>{codeBody}</code>
+                            </pre>
+                          );
+                        }}
+                      />
+                    ) : (
+                      <span className="text-slate-600 font-mono">{t('log_empty_content')}</span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex-1 overflow-y-auto p-4 font-mono text-xs text-slate-200 whitespace-pre-wrap break-all custom-scrollbar leading-relaxed selection:bg-indigo-500 selection:text-white">
+                    {renderedLogContent || <span className="text-slate-600">{t('log_empty_content')}</span>}
+                  </div>
+                )}
               </>
             ) : (
               <div className="flex-1 flex flex-col items-center justify-center text-slate-500 text-xs gap-3">

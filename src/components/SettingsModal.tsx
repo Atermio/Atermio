@@ -97,6 +97,10 @@ import {
   setModernProgressBarEnabled,
 } from '../utils/terminalProgressBar';
 import {
+  isTelemetryEnabled,
+  setTelemetryEnabled,
+} from '../utils/telemetryPrefs';
+import {
   SshHostKeyPolicy,
   getPortablePreferencesFilePath,
   getSshHostKeyPolicy,
@@ -186,6 +190,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [rightClickAction, setRightClickAction] = useState<'smart' | 'paste' | 'menu'>('smart');
   const [closeToTray, setCloseToTray] = useState<boolean>(true);
   const [modernProgressBar, setModernProgressBarState] = useState<boolean>(true);
+  const [telemetryEnabled, setTelemetryEnabledState] = useState<boolean>(true);
   const [sshHostKeyPolicy, setSshHostKeyPolicyState] = useState<SshHostKeyPolicy>('accept-new');
   const [prefsMirrorPath, setPrefsMirrorPath] = useState<string>('');
   const [prefsMirrorNotice, setPrefsMirrorNotice] = useState<string>('');
@@ -405,6 +410,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const savedCloseToTray = localStorage.getItem('atermio_close_to_tray');
       setCloseToTray(savedCloseToTray === null ? true : savedCloseToTray !== 'false');
       setModernProgressBarState(isModernProgressBarEnabled());
+      setTelemetryEnabledState(isTelemetryEnabled());
       setSshHostKeyPolicyState(getSshHostKeyPolicy());
       setPrefsMirrorNotice('');
       setDataStorageNotice('');
@@ -774,6 +780,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     localStorage.setItem('atermio_right_click_action', rightClickAction);
     localStorage.setItem('atermio_close_to_tray', closeToTray ? 'true' : 'false');
     setModernProgressBarEnabled(modernProgressBar);
+    setTelemetryEnabled(telemetryEnabled);
     setSshHostKeyPolicy(sshHostKeyPolicy);
     invoke('set_close_to_tray', { enabled: closeToTray }).catch(ignoreNonFatal('SettingsModal'));
     setAutoLogEnabled(autoLog);
@@ -1019,6 +1026,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         if (prefRes === 'applied') {
           setSshHostKeyPolicyState(getSshHostKeyPolicy());
           setModernProgressBarState(isModernProgressBarEnabled());
+          setTelemetryEnabledState(isTelemetryEnabled());
         }
       }
       setPendingExistingDirChoice(null);
@@ -3226,6 +3234,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
+              {/* Bottom status-bar telemetry toggle card (default ON; can disable for strict audit/bastion environments) */}
+              <div className="p-4 rounded-xl border border-slate-800 bg-slate-950/60 space-y-2">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+                      <Cpu className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>{t('telemetry_bar_toggle_title')}</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      {t('telemetry_bar_toggle_desc')}
+                    </p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={telemetryEnabled}
+                      onChange={(e) => setTelemetryEnabledState(e.target.checked)}
+                      className="sr-only peer"
+                    />
+                    <div className="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
+                  </label>
+                </div>
+              </div>
+
               {/* Terminal auto-wrap info card */}
               <div className="p-3 rounded-lg border border-slate-800 bg-slate-950/40 space-y-1.5">
                 <div className="flex items-center justify-between">
@@ -3408,6 +3440,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onPreferencesReloaded={() => {
                 setSshHostKeyPolicyState(getSshHostKeyPolicy());
                 setModernProgressBarState(isModernProgressBarEnabled());
+                setTelemetryEnabledState(isTelemetryEnabled());
               }}
               onOpenBackup={onOpenBackup}
               onOpenImport={onOpenImport}

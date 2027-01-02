@@ -1633,6 +1633,23 @@ pub fn stop_all_session_monitors() {
     }
 }
 
+/// Stops ONLY the background SSH telemetry monitor for a session without closing its interactive SSH shell.
+pub fn stop_session_telemetry_only(session_id: &str) {
+    let mut guard = ACTIVE_MONITORS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        if let Some(handle) = map.remove(session_id) {
+            kill_pid_tree(handle.child_pid);
+            if let Some(p) = handle.askpass_file {
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(p);
+                } else {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+}
+
 /// Stops background monitoring and command channels for session
 pub fn stop_session_monitor(session_id: &str) {
     let mut guard = ACTIVE_MONITORS.lock().unwrap_or_else(|e| e.into_inner());

@@ -6,6 +6,33 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Returns true when a shell history line is an internal Atermio shell-integration bootstrap
+/// or protocol marker that must never be surfaced in command history recall or persisted back.
+pub fn is_atermio_internal_history_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    t.contains("__ATERMIO_")
+        || t.contains("__AITM_")
+        || t.contains("_ahb='")
+        || t.contains("_ahb=\"$_ahb\"'")
+        || t.contains("unset _ahb")
+        || t.contains("$__ait_u8")
+        || t.contains("$global:__ait_tok")
+        || t.contains("function global:__ait_c")
+        || t.contains("function global:__ait_b64")
+        || t.contains("/tmp/.ait_r_")
+        || t.contains("/tmp/.ait_z_")
+        || t.contains(".ait_local_b_")
+        || t.contains(".ait_local_z_")
+        || t.contains(".ait_local_s_")
+        || (t.contains("stty -echo 2>/dev/null") && t.len() < 40)
+        || (t.contains("stty cols ") && t.contains("eval \"$(printf '%s' \"$_ahb\""))
+        || t.starts_with("shopt -s expand_aliases")
+        || t.starts_with("export HISTFILE=")
+}
+
 /// Reads host native terminal history from file.
 pub fn get_local_system_history() -> Vec<String> {
     let mut raw_lines: Vec<String> = Vec::new();
@@ -55,7 +82,7 @@ pub fn get_local_system_history() -> Vec<String> {
     let mut result: Vec<String> = Vec::new();
     for line in &raw_lines[start_idx..] {
         let t = line.trim();
-        if t.is_empty() || t.contains("__ATERMIO_") {
+        if is_atermio_internal_history_line(t) {
             continue;
         }
         if result.last().map(|last| last != t).unwrap_or(true) {
@@ -68,7 +95,7 @@ pub fn get_local_system_history() -> Vec<String> {
 /// Appends local command to native history file for bidirectional sync.
 pub fn append_local_system_history(command: &str) {
     let trimmed = command.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains("__ATERMIO_") {
+    if trimmed.is_empty() || trimmed.contains('\n') || is_atermio_internal_history_line(trimmed) {
         return;
     }
 
@@ -489,4 +516,25 @@ where
     }
 
     Err("Failed to establish local terminal channel".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_atermio_internal_history_line;
+
+    #[test]
+    fn filters_all_atermio_bootstrap_injections_from_history() {
+        assert!(is_atermio_internal_history_line(
+            r#"_ahb="$_ahb"'LTldPy4qfDQuWzQtOV0uKikgX2F4PTE7c2hvcHQgLXM='"#
+        ));
+        assert!(is_atermio_internal_history_line(
+            r#"stty cols 157 rows 47 echo 2>/dev/null; printf '\033[2J\033[H'; eval "$(printf '%s' "$_ahb" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null))"; unset _ahb"#
+        ));
+        assert!(is_atermio_internal_history_line(
+            r#"chcp 65001 >$null; Remove-Module PSReadLine -ErrorAction SilentlyContinue; $__ait_u8 = [System.Text.UTF8Encoding]::new($false);"#
+        ));
+        assert!(is_atermio_internal_history_line("stty -echo 2>/dev/null"));
+        assert!(!is_atermio_internal_history_line("docker compose ps"));
+        assert!(!is_atermio_internal_history_line("SELECT * FROM app_prod.users;"));
+    }
 }

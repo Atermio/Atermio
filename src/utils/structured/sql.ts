@@ -51,12 +51,13 @@ export function parseSqlAsciiTableOutput(lines: string[]): StructuredOutputData 
       if (cells.length === colCount) {
         rows.push({
           cells: cells.map((c) => (c === '' ? '—' : c)),
+          rawCells: cells,
           tone: 'default',
         });
       }
     }
     if (rows.length > 0) {
-      return { kind: 'sql_table', headers: headerCells, rows, alertCount: 0 };
+      return { kind: 'sql_table', headers: headerCells, rows, sqlTableFormat: 'box', alertCount: 0 };
     }
   }
 
@@ -91,18 +92,23 @@ export function parseSqlAsciiTableOutput(lines: string[]): StructuredOutputData 
       if (isContinuation) {
         const prev = rows[rows.length - 1];
         const prevLast = (prev.cells[colCount - 1] || '').replace(/\s*\+$/, '').trim();
-        prev.cells[colCount - 1] =
+        const merged =
           prevLast && prevLast !== '—' ? `${prevLast}; ${parts[colCount - 1]}` : parts[colCount - 1];
+        prev.cells[colCount - 1] = merged;
+        if (prev.rawCells) {
+          prev.rawCells[colCount - 1] = merged;
+        }
         continue;
       }
 
       rows.push({
         cells: parts.map((c) => (c === '' ? '—' : c)),
+        rawCells: parts,
         tone: 'default',
       });
     }
     if (rows.length > 0) {
-      return { kind: 'sql_table', headers, rows, alertCount: 0 };
+      return { kind: 'sql_table', headers, rows, sqlTableFormat: 'psql', alertCount: 0 };
     }
   }
 

@@ -3,6 +3,15 @@ import type { Session, StreamBlock, TabCompletionResult } from '../types';
 import { cleanPagerLine, isPagerMarker } from '../utils/terminalColorizer';
 import { formatTerminalColumns } from '../utils/streamExecutionHelpers';
 import { buildSshProxyPayload } from '../utils/sshProxy';
+import {
+  buildReplCatalogProbeQuery,
+  extractReplCompletionToken,
+  isSqlReplDialect,
+  parseReplCatalogNameList,
+  replCompletionCandidates,
+  type ReplSchemaCatalog,
+} from '../utils/replSession';
+import type { ReplSessionState } from './useUnifiedPtyEvents';
 
 export interface UseStreamCompletionOptions {
   session: Session;
@@ -36,6 +45,13 @@ export interface UseStreamCompletionOptions {
   setIsInputFocused: React.Dispatch<React.SetStateAction<boolean>>;
   getFormattedPrompt: (cwdOverride?: string, hostOverride?: string) => string;
   scrollToBottom: (force?: boolean) => void;
+  /** Optional Smart REPL refs for live `database.table` and schema-aware Tab completion. */
+  replSessionRef?: React.MutableRefObject<ReplSessionState | null>;
+  replHistoryRef?: React.MutableRefObject<string[]>;
+  replCatalogRef?: React.MutableRefObject<ReplSchemaCatalog>;
+  probeReplSqlSilentRef?: React.MutableRefObject<
+    (statement: string) => Promise<{ ok: boolean; stdout: string; error?: string }>
+  >;
 }
 
 /**
@@ -106,6 +122,10 @@ export function useStreamCompletion(opts: UseStreamCompletionOptions) {
     setIsInputFocused,
     getFormattedPrompt,
     scrollToBottom,
+    replSessionRef,
+    replHistoryRef,
+    replCatalogRef,
+    probeReplSqlSilentRef,
   } = opts;
 
   // Trigger Tab completion (single Tab opens popover/fills prefix, double Tab prints multi-column list)
@@ -526,8 +546,163 @@ export function useStreamCompletion(opts: UseStreamCompletionOptions) {
     }
   };
 
+  /**
+   * Smart REPL Tab completion supporting SQL keywords, history identifiers, live database names,
+   * current tables, and qualified `database.table` / `database.` completion via silent read-only probes.
+   */
+  const handleReplTabPress = async (
+    e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>
+  ) => {
+    e.preventDefault();
+    const replNow = replSessionRef?.current;
+    if (!replNow || isTabFetchingRef.current) return;
+
+    const target = e.currentTarget;
+    const caretPos = target.selectionStart ?? input.length;
+    const beforeCursor = input.slice(0, caretPos);
+    const afterCursor = input.slice(target.selectionEnd ?? caretPos);
+
+    // Cycle already-open candidate popover if user presses Tab again
+    if (
+      activeTabCandidates.length > 1 &&
+      lastTabCandidatesRef.current.length > 1
+    ) {
+      const nextIdx =
+        tabCycleIndexRef.current < 0
+          ? 0
+          : (tabCycleIndexRef.current + 1) % activeTabCandidates.length;
+      applyCandidateSelection(nextIdx);
+      return;
+    }
+
+    const tokInfo = extractReplCompletionToken(beforeCursor);
+    const catalog = replCatalogRef?.current;
+    const dialect = replNow.dialect;
+
+    // On-demand silent read-only catalog probe for `database.table`, `USE <db>`, or `FROM <table>`
+    if (
+      isSqlReplDialect(dialect) &&
+      catalog &&
+      probeReplSqlSilentRef?.current &&
+      !replNow.runningExecId
+    ) {
+      isTabFetchingRef.current = true;
+      try {
+        if (tokInfo.hasDot && tokInfo.qualifier) {
+          const dbKey = tokInfo.qualifier.toLowerCase();
+          if (!catalog.tablesByDb[dbKey]) {
+            const probeSql = buildReplCatalogProbeQuery(dialect, 'db_tables', tokInfo.qualifier);
+            if (probeSql) {
+              const res = await probeReplSqlSilentRef.current(probeSql);
+              if (res.ok && res.stdout) {
+                const tables = parseReplCatalogNameList(res.stdout);
+                catalog.tablesByDb[dbKey] = tables;
+                if (!catalog.databases.some((d) => d.toLowerCase() === dbKey)) {
+                  catalog.databases = [...catalog.databases, tokInfo.qualifier];
+                }
+              }
+            }
+          }
+        } else if (tokInfo.clauseContext === 'database') {
+          if (catalog.databases.length === 0) {
+            const probeSql = buildReplCatalogProbeQuery(dialect, 'databases');
+            if (probeSql) {
+              const res = await probeReplSqlSilentRef.current(probeSql);
+              if (res.ok && res.stdout) {
+                catalog.databases = parseReplCatalogNameList(res.stdout);
+              }
+            }
+          }
+        } else if (tokInfo.clauseContext === 'table') {
+          if (catalog.currentTables.length === 0) {
+            const tblProbe = buildReplCatalogProbeQuery(dialect, 'current_tables');
+            if (tblProbe) {
+              const res = await probeReplSqlSilentRef.current(tblProbe);
+              if (res.ok && res.stdout) {
+                catalog.currentTables = parseReplCatalogNameList(res.stdout);
+              }
+            }
+          }
+          if (catalog.databases.length === 0) {
+            const dbProbe = buildReplCatalogProbeQuery(dialect, 'databases');
+            if (dbProbe) {
+              const res = await probeReplSqlSilentRef.current(dbProbe);
+              if (res.ok && res.stdout) {
+                catalog.databases = parseReplCatalogNameList(res.stdout);
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: fall back cleanly to history & keyword candidates
+      } finally {
+        isTabFetchingRef.current = false;
+      }
+    }
+
+    const cands = replCompletionCandidates(
+      beforeCursor,
+      dialect,
+      replHistoryRef?.current || [],
+      catalog
+    );
+    if (cands.length === 0) return;
+
+    setGhostListDismissed(true);
+    setGhostListManualOpen(false);
+    setGhostListIdx(-1);
+
+    const replaceStart = tokInfo.replaceStart;
+    if (cands.length === 1) {
+      const fill = cands[0];
+      const nextInput = beforeCursor.slice(0, replaceStart) + fill + afterCursor;
+      setInput(nextInput);
+      setActiveTabCandidates([]);
+      lastTabCandidatesRef.current = [];
+      setSelectedCandidateIndex(-1);
+      tabCycleIndexRef.current = -1;
+      const nextPos = replaceStart + fill.length;
+      tabReplaceRangeRef.current = { start: replaceStart, end: nextPos };
+      setTimeout(() => {
+        inputRef.current?.setSelectionRange(nextPos, nextPos);
+      }, 0);
+      return;
+    }
+
+    // Multiple candidates: extend common prefix if possible and show the interactive Tab popover
+    let prefix = cands[0];
+    for (const c of cands) {
+      let i = 0;
+      while (
+        i < prefix.length &&
+        i < c.length &&
+        prefix[i].toLowerCase() === c[i].toLowerCase()
+      ) {
+        i++;
+      }
+      prefix = prefix.slice(0, i);
+    }
+
+    const applied = prefix.length > tokInfo.token.length ? prefix : tokInfo.token;
+    const nextInput = beforeCursor.slice(0, replaceStart) + applied + afterCursor;
+    const nextPos = replaceStart + applied.length;
+    if (applied !== tokInfo.token) {
+      setInput(nextInput);
+    }
+    tabReplaceRangeRef.current = { start: replaceStart, end: nextPos };
+    setActiveTabCandidates(cands);
+    lastTabCandidatesRef.current = cands;
+    tabCycleIndexRef.current = -1;
+    setSelectedCandidateIndex(-1);
+    setTimeout(() => {
+      inputRef.current?.setSelectionRange(nextPos, nextPos);
+    }, 0);
+    scrollToBottom(true);
+  };
+
   return {
     handleTabPress,
+    handleReplTabPress,
     applyCandidateSelection,
     commitTabCandidate,
     findVerticalCandidateIndex,

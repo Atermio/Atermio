@@ -18,7 +18,12 @@ import {
   dismissStructuredCardHint,
   STRUCTURED_CARD_HINT_DISMISSED_EVENT,
 } from '../utils/structuredOutput';
-import { StructuredOutputCard } from './StructuredOutputCard';
+import {
+  StructuredOutputCard,
+  type SqlBatchExecutionOptions,
+  type SqlBatchExecutionResult,
+  type SqlSilentProbeResult,
+} from './StructuredOutputCard';
 import {
   isModernProgressBarEnabled,
   TERMINAL_PREFS_UPDATED_EVENT,
@@ -46,6 +51,19 @@ interface TerminalFlowBlockProps {
   /** Stable callbacks allowing interactive structured cards to run read-only diagnostics or prefill commands */
   onRunCommand?: (cmd: string) => void;
   onFillCommand?: (cmd: string) => void;
+  /** Optional SQL REPL metadata for `sql_table` inline editing */
+  replDialect?: string;
+  replPagerPartial?: boolean;
+  activeReplDialect?: string;
+  onExecuteSqlStatements?: (
+    statements: string[],
+    options?: SqlBatchExecutionOptions
+  ) => Promise<SqlBatchExecutionResult>;
+  onProbeReplSql?: (statement: string) => Promise<SqlSilentProbeResult>;
+  onRefreshReplBlockInPlace?: (
+    blockId: string,
+    query: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   /**
    * Line wrapping policy: 'wrap' soft-wraps long lines, 'nowrap' keeps column alignment with
    * horizontal scrolling, 'auto' (default) picks nowrap for tabular output.
@@ -73,6 +91,12 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
   onAnalyzeBlockById,
   onRunCommand,
   onFillCommand,
+  replDialect,
+  replPagerPartial,
+  activeReplDialect,
+  onExecuteSqlStatements,
+  onProbeReplSql,
+  onRefreshReplBlockInPlace,
   wrapMode = 'auto',
   searchQuery,
   searchCaseSensitive = false,
@@ -364,6 +388,9 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
             data={structuredData}
             command={command}
             executionTimeMs={executionTimeMs}
+            replDialect={replDialect}
+            replPagerPartial={replPagerPartial}
+            activeReplDialect={activeReplDialect}
             onSwitchToRaw={() => handleSetCardMode(false)}
             onAnalyzeBlock={
               onAnalyzeBlockById && blockId && status !== 'running'
@@ -373,6 +400,13 @@ export const TerminalFlowBlock: React.FC<TerminalFlowBlockProps> = React.memo(({
             onToggleCollapse={canCollapse ? toggleCollapse : undefined}
             onRunCommand={onRunCommand}
             onFillCommand={onFillCommand}
+            onExecuteSqlStatements={onExecuteSqlStatements}
+            onProbeReplSql={onProbeReplSql}
+            onRefreshInPlace={
+              onRefreshReplBlockInPlace && blockId
+                ? (q) => onRefreshReplBlockInPlace(blockId, q)
+                : undefined
+            }
           />
         ) : (
           <>

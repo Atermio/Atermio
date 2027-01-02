@@ -4301,23 +4301,42 @@ export function App() {
               isOpen={isCopilotOpen}
               onClose={() => setIsCopilotOpen(false)}
               activeSession={activeSessions.find((s) => s.id === activeSessionId) || activeSessions[0] || null}
+              openSessions={activeSessions}
+              savedSessions={savedSessions}
               visiblePaneSnapshots={visiblePaneSnapshots}
               getPaneRecentText={getPaneRecentText}
               aiConfig={aiConfig}
               onUpdateAiConfig={handleSaveAiConfig}
-              onExecuteInTerminal={(cmd) => {
+              onOpenTargetSession={(target) => {
+                const existing = activeSessions.find(
+                  (s) => s.id === target.id || (target.savedId && s.savedId === target.savedId)
+                );
+                if (existing) {
+                  setActiveSessionId(existing.id);
+                  return;
+                }
+                const saved = savedSessions.find(
+                  (s) => s.id === (target.savedId || target.id)
+                );
+                if (saved) {
+                  handleOpenSavedSession(saved);
+                }
+              }}
+              onExecuteInTerminal={(cmd, targetSessionId) => {
+                const sid = targetSessionId || activeSessionId;
                 window.dispatchEvent(
                   new CustomEvent('atermio-broadcast-command', {
                     detail: {
-                      commandsBySessionId: { [activeSessionId]: cmd },
+                      commandsBySessionId: { [sid]: cmd },
                     },
                   })
                 );
               }}
-              onInsertInTerminal={(cmd) => {
+              onInsertInTerminal={(cmd, targetSessionId) => {
+                const sid = targetSessionId || activeSessionId;
                 window.dispatchEvent(
                   new CustomEvent('atermio-insert-command', {
-                    detail: { command: cmd, targetSessionId: activeSessionId },
+                    detail: { command: cmd, targetSessionId: sid },
                   })
                 );
               }}

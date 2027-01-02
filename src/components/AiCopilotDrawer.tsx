@@ -4,6 +4,9 @@ import { buildSshProxyPayload } from '../utils/sshProxy';
 import { useTauriEvent } from '../hooks/useTauriEvent';
 import {
   Bot,
+  AtSign,
+  ExternalLink,
+  Server,
   X,
   Send,
   Square,
@@ -31,11 +34,13 @@ import {
   ChevronDown,
   ChevronUp,
   Cpu,
+  ListCollapse,
   RefreshCw,
   Settings,
 } from 'lucide-react';
 import {
   Session,
+  SavedSession,
   AiConfig,
   AiAttachment,
   AiSkill,
@@ -43,12 +48,23 @@ import {
   RiskLevel,
   CopilotToolStep,
   CopilotCommandStep,
+  CopilotBatchTargetResult,
   CopilotChatMessage,
   AiChatResponse,
   ProposedFileEdit,
 } from '../types';
+import {
+  buildCopilotTargetCatalog,
+  copilotTargetToSession,
+  extractAtMentionQuery,
+  filterCopilotTargets,
+  formatCopilotTargetLabel,
+  type CopilotTargetSession,
+} from '../utils/copilotTargets';
 import { useI18n, type I18nKey } from '../utils/i18n';
 import {
+  buildCompactCopilotDigestText,
+  compactCopilotApiHistory,
   resolveTerminalContextBudget,
   truncateTerminalContextTail,
 } from '../utils/aiContextBudget';
@@ -112,12 +128,15 @@ export interface AiCopilotDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   activeSession?: Session | null;
+  openSessions?: Session[];
+  savedSessions?: SavedSession[];
   visiblePaneSnapshots: PaneContextSnapshot[];
   /** Reads latest cached terminal text lazily from ref without triggering root App re-renders. */
   getPaneRecentText?: (sessionId: string) => string;
   aiConfig: AiConfig;
-  onExecuteInTerminal: (command: string) => void;
-  onInsertInTerminal: (command: string) => void;
+  onExecuteInTerminal: (command: string, targetSessionId?: string) => void;
+  onInsertInTerminal: (command: string, targetSessionId?: string) => void;
+  onOpenTargetSession?: (target: { id: string; savedId?: string }) => void;
   onOpenFileDiff: (edit: { path?: string; content: string; description?: string }) => void;
   onOpenSettingsTab?: (tab: string) => void;
   onUpdateAiConfig?: (next: AiConfig) => void;
@@ -487,11 +506,14 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   isOpen,
   onClose,
   activeSession,
+  openSessions,
+  savedSessions,
   visiblePaneSnapshots,
   getPaneRecentText,
   aiConfig,
   onExecuteInTerminal,
   onInsertInTerminal,
+  onOpenTargetSession,
   onOpenFileDiff,
   onOpenSettingsTab,
   onUpdateAiConfig,
@@ -499,13 +521,118 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   const { t, lang } = useI18n();
   const [messages, setMessages] = useState<CopilotChatMessage[]>([]);
   const [input, setInput] = useState('');
+  const [cursorPos, setCursorPos] = useState(0);
   const [attachments, setAttachments] = useState<AiAttachment[]>([]);
   const [isThinking, setIsThinking] = useState(false);
   const [liveToolSteps, setLiveToolSteps] = useState<CopilotToolStep[]>([]);
   const [liveCmdSteps, setLiveCmdSteps] = useState<CopilotCommandStep[]>([]);
   const [liveStreamReply, setLiveStreamReply] = useState<string>('');
+  const [liveBatchRuns, setLiveBatchRuns] = useState<CopilotBatchTargetResult[]>([]);
+  const [expandedBatchKeys, setExpandedBatchKeys] = useState<Record<string, boolean>>({});
   const [expandedCmdStepIds, setExpandedCmdStepIds] = useState<Record<string, boolean>>({});
   const [contextScope, setContextScope] = useState<'active' | 'all_panes'>('active');
+
+  // `@` Multi-Session Targeting (supports both open tabs and unopened saved hosts with zero cross-talk)
+  const [selectedTargetIds, setSelectedTargetIds] = useState<string[]>([]);
+  const [showTargetPicker, setShowTargetPicker] = useState(false);
+  const [targetPickerSearch, setTargetPickerSearch] = useState('');
+  const [atMentionDismissed, setAtMentionDismissed] = useState(false);
+  const [selectedMentionIdx, setSelectedMentionIdx] = useState(0);
+  const targetPickerRef = useRef<HTMLDivElement>(null);
+  const targetBtnRef = useRef<HTMLButtonElement>(null);
+
+  const targetCatalog = useMemo(
+    () =>
+      buildCopilotTargetCatalog(
+        openSessions && openSessions.length > 0
+          ? openSessions
+          : activeSession
+          ? [activeSession]
+          : [],
+        savedSessions || []
+      ),
+    [openSessions, activeSession, savedSessions]
+  );
+
+  const selectedTargets = useMemo<CopilotTargetSession[]>(() => {
+    const byId = new Map(targetCatalog.map((item) => [item.id, item]));
+    const bySavedId = new Map(
+      targetCatalog.filter((item) => item.savedId).map((item) => [item.savedId!, item])
+    );
+    const out: CopilotTargetSession[] = [];
+    const seen = new Set<string>();
+    for (const id of selectedTargetIds) {
+      const found = byId.get(id) || bySavedId.get(id);
+      if (found && !seen.has(found.id)) {
+        seen.add(found.id);
+        out.push(found);
+      }
+    }
+    return out;
+  }, [selectedTargetIds, targetCatalog]);
+
+  const selectedTargetIdSet = useMemo(
+    () => new Set(selectedTargets.map((item) => item.id)),
+    [selectedTargets]
+  );
+
+  const atMentionMatch = useMemo(
+    () => (atMentionDismissed ? null : extractAtMentionQuery(input, cursorPos)),
+    [input, cursorPos, atMentionDismissed]
+  );
+
+  const visibleMentionTargets = useMemo(
+    () =>
+      atMentionMatch
+        ? filterCopilotTargets(targetCatalog, atMentionMatch.query, selectedTargetIdSet).slice(0, 12)
+        : [],
+    [atMentionMatch, targetCatalog, selectedTargetIdSet]
+  );
+
+  const isAtMentionPopupVisible = Boolean(atMentionMatch && visibleMentionTargets.length > 0);
+
+  const toggleTargetSession = useCallback((target: CopilotTargetSession) => {
+    setSelectedTargetIds((prev) =>
+      prev.includes(target.id) ? prev.filter((id) => id !== target.id) : [...prev, target.id]
+    );
+  }, []);
+
+  const applyAtMentionTarget = useCallback(
+    (target: CopilotTargetSession) => {
+      setSelectedTargetIds((prev) => (prev.includes(target.id) ? prev : [...prev, target.id]));
+      if (atMentionMatch) {
+        const nextText = (
+          input.slice(0, atMentionMatch.start) + input.slice(atMentionMatch.end)
+        ).replace(/\s{2,}/g, ' ');
+        setInput(nextText);
+        setCursorPos(atMentionMatch.start);
+        setTimeout(() => {
+          textareaRef.current?.focus();
+          textareaRef.current?.setSelectionRange(atMentionMatch.start, atMentionMatch.start);
+        }, 0);
+      }
+      setAtMentionDismissed(true);
+      setSelectedMentionIdx(0);
+    },
+    [atMentionMatch, input]
+  );
+
+  useEffect(() => {
+    if (!showTargetPicker) return;
+    const onDocDown = (ev: MouseEvent) => {
+      const targetNode = ev.target as Node;
+      if (
+        targetPickerRef.current &&
+        !targetPickerRef.current.contains(targetNode) &&
+        targetBtnRef.current &&
+        !targetBtnRef.current.contains(targetNode)
+      ) {
+        setShowTargetPicker(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [showTargetPicker]);
   const [approvalMode, setApprovalModeState] = useState<ApprovalMode>(() => getApprovalMode());
   const [toolsOn, setToolsOn] = useState<boolean>(() => isAiToolsEnabled());
   const [kbOn, setKbOn] = useState<boolean>(() => getKbConfig().enabled);
@@ -817,17 +944,39 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   const activeReqIdRef = useRef<string | null>(null);
   const activeStreamRawRef = useRef<string>('');
   const activeMaskerRef = useRef<{ masker: PrivacyMasker; enabled: boolean } | null>(null);
+  const batchReqMetaRef = useRef<
+    Map<
+      string,
+      {
+        sessionId: string;
+        masker: PrivacyMasker;
+        privacyEnabled: boolean;
+        rawStream: string;
+      }
+    >
+  >(new Map());
   const [isStopping, setIsStopping] = useState(false);
 
   const handleStopCopilot = useCallback(async () => {
     const reqId = activeReqIdRef.current;
-    if (!reqId) return;
+    const batchEntries = Array.from(batchReqMetaRef.current.entries());
+    if (!reqId && batchEntries.length === 0) return;
     setIsStopping(true);
     try {
-      await invoke('cancel_copilot_chat', {
-        requestId: reqId,
-        sessionId: activeSession?.id || null,
-      });
+      if (reqId) {
+        await invoke('cancel_copilot_chat', {
+          requestId: reqId,
+          sessionId: activeSession?.id || null,
+        });
+      }
+      await Promise.allSettled(
+        batchEntries.map(([bReqId, meta]) =>
+          invoke('cancel_copilot_chat', {
+            requestId: bReqId,
+            sessionId: meta.sessionId || null,
+          })
+        )
+      );
     } catch (nonFatalErr) {
       reportNonFatalError('AiCopilotDrawer', nonFatalErr);
     }
@@ -885,7 +1034,21 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   useTauriEvent<CopilotToolStep>(
     'copilot-tool-step',
     (step) => {
-      if (!step || step.request_id !== activeReqIdRef.current) return;
+      if (!step) return;
+      if (step.request_id && batchReqMetaRef.current.has(step.request_id)) {
+        setLiveBatchRuns((prev) =>
+          prev.map((run) => {
+            if (run.requestId !== step.request_id) return run;
+            const list = run.toolSteps ? [...run.toolSteps] : [];
+            const idx = list.findIndex((s) => s.step_id === step.step_id);
+            if (idx >= 0) list[idx] = step;
+            else list.push(step);
+            return { ...run, toolSteps: list };
+          })
+        );
+        return;
+      }
+      if (step.request_id !== activeReqIdRef.current) return;
       setLiveToolSteps((prev) => {
         const idx = prev.findIndex((s) => s.step_id === step.step_id);
         if (idx >= 0) {
@@ -902,7 +1065,34 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   useTauriEvent<CopilotCommandStep>(
     'copilot-cmd-step',
     (step) => {
-      if (!step || step.request_id !== activeReqIdRef.current) return;
+      if (!step) return;
+      if (step.request_id && batchReqMetaRef.current.has(step.request_id)) {
+        const meta = batchReqMetaRef.current.get(step.request_id)!;
+        const restoredStep: CopilotCommandStep = {
+          ...step,
+          command: meta.privacyEnabled ? meta.masker.restore(step.command) : step.command,
+          explanation: meta.privacyEnabled
+            ? meta.masker.restore(step.explanation)
+            : step.explanation,
+          output: step.output
+            ? meta.privacyEnabled
+              ? meta.masker.restore(step.output)
+              : step.output
+            : undefined,
+        };
+        setLiveBatchRuns((prev) =>
+          prev.map((run) => {
+            if (run.requestId !== step.request_id) return run;
+            const list = run.commandSteps ? [...run.commandSteps] : [];
+            const idx = list.findIndex((s) => s.step_id === restoredStep.step_id);
+            if (idx >= 0) list[idx] = restoredStep;
+            else list.push(restoredStep);
+            return { ...run, commandSteps: list };
+          })
+        );
+        return;
+      }
+      if (step.request_id !== activeReqIdRef.current) return;
       setLiveCmdSteps((prev) => {
         const idx = prev.findIndex((s) => s.step_id === step.step_id);
         if (idx >= 0) {
@@ -919,7 +1109,23 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
   useTauriEvent<{ request_id?: string; delta?: string; reset?: boolean }>(
     'ai-chat-stream-delta',
     (payload) => {
-      if (!payload || payload.request_id !== activeReqIdRef.current) return;
+      if (!payload || !payload.request_id) return;
+      if (batchReqMetaRef.current.has(payload.request_id)) {
+        const meta = batchReqMetaRef.current.get(payload.request_id)!;
+        if (payload.reset) meta.rawStream = '';
+        if (payload.delta) meta.rawStream += payload.delta;
+        const display = meta.privacyEnabled
+          ? meta.masker.restore(meta.rawStream)
+          : meta.rawStream;
+        const targetReqId = payload.request_id;
+        setLiveBatchRuns((prev) =>
+          prev.map((run) =>
+            run.requestId === targetReqId ? { ...run, reply: display } : run
+          )
+        );
+        return;
+      }
+      if (payload.request_id !== activeReqIdRef.current) return;
       if (payload.reset) {
         activeStreamRawRef.current = '';
       }
@@ -1196,6 +1402,28 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
     return truncateTerminalContextTail(text, budget.totalMaxChars);
   }, [aiConfig, contextScope, visiblePaneSnapshots, activeSession, getPaneRecentText]);
 
+  const buildIsolatedContextForTarget = useCallback(
+    (target: CopilotTargetSession): string => {
+      const budget = resolveTerminalContextBudget(aiConfig);
+      if (target.isOpen) {
+        const snap = visiblePaneSnapshots.find((p) => p.sessionId === target.id);
+        const liveText =
+          (getPaneRecentText ? getPaneRecentText(target.id) : '') || snap?.recentText || '';
+        const text = `Target Session (OPEN): ${target.name} (${target.type.toUpperCase()}${
+          target.host ? ` @ ${target.host}` : ''
+        })\n${liveText || '(No recent terminal output)'}`;
+        return truncateTerminalContextTail(text, budget.totalMaxChars);
+      }
+      return (
+        `Target Session (SAVED / HEADLESS): ${target.name} (${target.type.toUpperCase()}${
+          target.host ? ` @ ${target.host}${target.port ? `:${target.port}` : ''}` : ''
+        }${target.user ? `, user=${target.user}` : ''})\n` +
+        `This session is not open in a UI tab; execute commands directly against this host via terminal command tools.`
+      );
+    },
+    [aiConfig, getPaneRecentText, visiblePaneSnapshots]
+  );
+
   const sendCopilotTurn = useCallback(
     async (overridePrompt?: string, extraAttachments?: AiAttachment[]) => {
       const rawPrompt = (overridePrompt !== undefined ? overridePrompt : input).trim();
@@ -1206,6 +1434,13 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
       const displayPrompt =
         rawPrompt || mergedAtts.map((a) => `[${a.name}]`).join(' ');
 
+      const pinnedTargets = selectedTargets;
+      const isMultiBatch = pinnedTargets.length >= 2;
+      const explicitSingleTarget = pinnedTargets.length === 1 ? pinnedTargets[0] : null;
+      const effectiveSingleSession = explicitSingleTarget
+        ? copilotTargetToSession(explicitSingleTarget)
+        : activeSession || null;
+
       const userMsg: CopilotChatMessage = {
         id: `u-${Date.now()}`,
         role: 'user',
@@ -1213,14 +1448,12 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         timestamp: Date.now(),
         attachments: mergedAtts.length > 0 ? mergedAtts : undefined,
         matchedSkill: matchedSkill?.slashCommand,
+        targetSessionId: explicitSingleTarget?.id,
+        targetLabels:
+          pinnedTargets.length > 0
+            ? pinnedTargets.map((tg) => formatCopilotTargetLabel(tg))
+            : undefined,
       };
-
-      const reqId = `cop-req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      activeReqIdRef.current = reqId;
-      activeStreamRawRef.current = '';
-      setLiveToolSteps([]);
-      setLiveCmdSteps([]);
-      setLiveStreamReply('');
 
       const nextHistory = [...messages, userMsg];
       setMessages(nextHistory);
@@ -1229,32 +1462,231 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
       setIsThinking(true);
 
       const privacyEnabled = isPrivacyMaskingEnabled();
-      const masker = new PrivacyMasker(activeSession, aiConfig.apiKey ? [aiConfig.apiKey] : []);
+      const kbCfg = getKbConfig();
+      const mcpServers = getSavedMcpServers();
+      const contextBudget = resolveTerminalContextBudget(aiConfig);
+      const combinedSystemPrompt = [
+        aiConfig.systemPrompt?.trim() || '',
+        matchedSkill ? `[Active Skill ${matchedSkill.name}]:\n${matchedSkill.instructions}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      // Branch A: Multi-Session Isolated Batch Execution (2+ pinned `@` targets, zero cross-talk)
+      if (isMultiBatch) {
+        const batchTs = Date.now();
+        const initialRuns: CopilotBatchTargetResult[] = pinnedTargets.map((tg, idx) => ({
+          requestId: `cop-batch-${batchTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          targetId: tg.id,
+          savedId: tg.savedId,
+          sessionName: tg.name,
+          sessionType: tg.type,
+          host: tg.host,
+          isOpen: tg.isOpen,
+          status: 'running',
+          reply: '',
+          commandSteps: [],
+          toolSteps: [],
+        }));
+
+        batchReqMetaRef.current.clear();
+        pinnedTargets.forEach((tg, idx) => {
+          const targetSession = copilotTargetToSession(tg);
+          const masker = new PrivacyMasker(
+            targetSession,
+            aiConfig.apiKey ? [aiConfig.apiKey] : []
+          );
+          batchReqMetaRef.current.set(initialRuns[idx].requestId, {
+            sessionId: targetSession.id,
+            masker,
+            privacyEnabled,
+            rawStream: '',
+          });
+        });
+
+        setLiveBatchRuns(initialRuns);
+        const finalizedRuns: CopilotBatchTargetResult[] = initialRuns.map((r) => ({ ...r }));
+
+        try {
+          const concurrency = Math.min(3, pinnedTargets.length);
+          let cursor = 0;
+
+          const runOneTarget = async (idx: number) => {
+            const tg = pinnedTargets[idx];
+            const runInit = initialRuns[idx];
+            const targetSession = copilotTargetToSession(tg);
+            const meta = batchReqMetaRef.current.get(runInit.requestId)!;
+            const masker = meta.masker;
+
+            const rawCtx = buildIsolatedContextForTarget(tg);
+            const safeCtx = privacyEnabled ? masker.mask(rawCtx) : rawCtx;
+
+            if (isAutoLogAiEnabled()) {
+              appendSessionLog(
+                targetSession.id,
+                targetSession.name,
+                targetSession.host,
+                `\n[AI PROMPT] (Copilot Batch) ${displayPrompt}\n`
+              );
+            }
+
+            // Isolated per-host API prompt: send ONLY the current prompt + attachments (never cross-contaminate with other hosts)
+            const singleTurnText = matchedSkill ? remainingPrompt : displayPrompt;
+            const isolatedHistory = [
+              {
+                role: 'user',
+                content: privacyEnabled ? masker.mask(singleTurnText) : singleTurnText,
+                attachments: userMsg.attachments?.map((att) => ({
+                  name: att.name,
+                  kind: att.kind,
+                  content:
+                    att.kind === 'text' && privacyEnabled
+                      ? masker.mask(att.content)
+                      : att.content,
+                  mime_type: att.mimeType || null,
+                })),
+              },
+            ];
+
+            try {
+              const resp = await invoke<AiChatResponse>('ask_ai_chat', {
+                requestId: runInit.requestId,
+                approvalMode,
+                history: isolatedHistory,
+                terminalContext: safeCtx,
+                contextMaxChars: contextBudget.totalMaxChars,
+                apiKey: aiConfig.apiKey || null,
+                baseUrl: aiConfig.baseUrl || null,
+                model: aiConfig.model || null,
+                systemPrompt: combinedSystemPrompt || null,
+                environment: resolveSessionEnvironmentLabel(targetSession),
+                language: lang,
+                toolsEnabled: toolsOn,
+                sessionContext: buildRemoteSessionPayload(targetSession),
+                kbSources: kbCfg.sources,
+                kbEnabled: kbOn,
+                mcpServers,
+                privacyMasking: privacyEnabled,
+              });
+
+              const wasCancelled = resp.reply === '__COPILOT_CANCELLED__';
+              const restoredReply = wasCancelled
+                ? meta.rawStream.trim()
+                  ? `${privacyEnabled ? masker.restore(meta.rawStream) : meta.rawStream}\n\n> ${t('copilot_stopped_notice')}`
+                  : `> ${t('copilot_stopped_notice')}`
+                : privacyEnabled
+                ? masker.restore(resp.reply)
+                : resp.reply;
+
+              const restoredCmdSteps: CopilotCommandStep[] | undefined = resp.command_steps?.map(
+                (cs) => ({
+                  ...cs,
+                  command: privacyEnabled ? masker.restore(cs.command) : cs.command,
+                  explanation: privacyEnabled ? masker.restore(cs.explanation) : cs.explanation,
+                  output: cs.output
+                    ? privacyEnabled
+                      ? masker.restore(cs.output)
+                      : cs.output
+                    : undefined,
+                })
+              );
+
+              const completedRun: CopilotBatchTargetResult = {
+                ...runInit,
+                status: wasCancelled ? 'cancelled' : 'completed',
+                reply: restoredReply,
+                commandSteps: restoredCmdSteps,
+                toolSteps: resp.tool_steps,
+                suggestedCommands: wasCancelled
+                  ? []
+                  : (resp.suggested_commands || []).map((c) =>
+                      privacyEnabled ? masker.restore(c) : c
+                    ),
+                usedTools: resp.used_tools,
+              };
+              finalizedRuns[idx] = completedRun;
+
+              if (isAutoLogAiEnabled()) {
+                appendSessionLog(
+                  targetSession.id,
+                  targetSession.name,
+                  targetSession.host,
+                  `[AI PLAN] (Copilot Batch)\n${restoredReply}\n`
+                );
+              }
+            } catch (err: unknown) {
+              finalizedRuns[idx] = {
+                ...runInit,
+                status: 'error',
+                reply: '',
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+
+            setLiveBatchRuns((prev) =>
+              prev.map((r) => (r.requestId === runInit.requestId ? finalizedRuns[idx] : r))
+            );
+          };
+
+          await Promise.all(
+            Array.from({ length: concurrency }, async () => {
+              while (cursor < pinnedTargets.length) {
+                const idx = cursor++;
+                await runOneTarget(idx);
+              }
+            })
+          );
+
+          const okCount = finalizedRuns.filter((r) => r.status === 'completed').length;
+          const summaryMsg: CopilotChatMessage = {
+            id: `batch-${Date.now()}`,
+            role: 'assistant',
+            content: t('copilot_batch_summary_header')
+              .replace('{ok}', String(okCount))
+              .replace('{total}', String(finalizedRuns.length)),
+            timestamp: Date.now(),
+            targetLabels: pinnedTargets.map((tg) => formatCopilotTargetLabel(tg)),
+            batchResults: finalizedRuns,
+          };
+          setMessages((prev) => [...prev, summaryMsg]);
+        } finally {
+          batchReqMetaRef.current.clear();
+          setLiveBatchRuns([]);
+          setIsStopping(false);
+          setIsThinking(false);
+        }
+        return;
+      }
+
+      // Branch B: Single-target execution (either explicitly pinned single `@` session or active tab)
+      const reqId = `cop-req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      activeReqIdRef.current = reqId;
+      activeStreamRawRef.current = '';
+      setLiveToolSteps([]);
+      setLiveCmdSteps([]);
+      setLiveStreamReply('');
+
+      const masker = new PrivacyMasker(
+        effectiveSingleSession,
+        aiConfig.apiKey ? [aiConfig.apiKey] : []
+      );
       activeMaskerRef.current = { masker, enabled: privacyEnabled };
-      const rawCtx = buildTerminalContextText();
+      const rawCtx = explicitSingleTarget
+        ? buildIsolatedContextForTarget(explicitSingleTarget)
+        : buildTerminalContextText();
       const safeCtx = privacyEnabled ? masker.mask(rawCtx) : rawCtx;
 
-      if (activeSession && isAutoLogAiEnabled()) {
+      if (effectiveSingleSession && isAutoLogAiEnabled()) {
         appendSessionLog(
-          activeSession.id,
-          activeSession.name,
-          activeSession.host,
+          effectiveSingleSession.id,
+          effectiveSingleSession.name,
+          effectiveSingleSession.host,
           `\n[AI PROMPT] (Copilot) ${displayPrompt}\n`
         );
       }
 
       try {
-        const kbCfg = getKbConfig();
-        const mcpServers = getSavedMcpServers();
-
-        const combinedSystemPrompt = [
-          aiConfig.systemPrompt?.trim() || '',
-          matchedSkill ? `[Active Skill ${matchedSkill.name}]:\n${matchedSkill.instructions}` : '',
-        ]
-          .filter(Boolean)
-          .join('\n\n');
-
-        const apiHistory = nextHistory.map((m, idx) => {
+        const rawApiHistory = nextHistory.map((m, idx) => {
           const textToMask =
             idx === nextHistory.length - 1 && matchedSkill ? remainingPrompt : m.content;
           return {
@@ -1269,8 +1701,8 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
             })),
           };
         });
+        const { messages: apiHistory } = compactCopilotApiHistory(rawApiHistory, { lang });
 
-        const contextBudget = resolveTerminalContextBudget(aiConfig);
         const resp = await invoke<AiChatResponse>('ask_ai_chat', {
           requestId: reqId,
           approvalMode,
@@ -1281,21 +1713,14 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
           baseUrl: aiConfig.baseUrl || null,
           model: aiConfig.model || null,
           systemPrompt: combinedSystemPrompt || null,
-          environment: resolveSessionEnvironmentLabel(activeSession),
+          environment: resolveSessionEnvironmentLabel(effectiveSingleSession),
           language: lang,
           toolsEnabled: toolsOn,
-          sessionContext: buildRemoteSessionPayload(activeSession),
+          sessionContext: buildRemoteSessionPayload(effectiveSingleSession),
           kbSources: kbCfg.sources,
           kbEnabled: kbOn,
           mcpServers,
-          privacyMasking: (() => {
-            try {
-              const v = localStorage.getItem('atermio_privacy_masking_enabled');
-              return v === null ? true : v === 'true';
-            } catch {
-              return true;
-            }
-          })(),
+          privacyMasking: privacyEnabled,
         });
 
         const wasCancelled = resp.reply === '__COPILOT_CANCELLED__';
@@ -1346,14 +1771,19 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
           kbHits: resp.kb_hits,
           suggestedCommands: restoredCmds,
           proposedFileEdits: restoredEdits,
+          targetSessionId: explicitSingleTarget?.id,
+          targetLabels: explicitSingleTarget
+            ? [formatCopilotTargetLabel(explicitSingleTarget)]
+            : undefined,
         };
 
         setMessages((prev) => [...prev, assistantMsg]);
 
         // Fallback Command Approval Hook for non-tool models that only emit Markdown command fences:
-        // Automatically stage the primary runnable code block into Command Approval (or auto-run under Safe/Full)
+        // Only runs against open sessions so unopened saved targets never cross-talk into the active tab.
         const canRunOnActive =
-          !activeSession || ['local', 'ssh', 'telnet', 'serial'].includes(activeSession.type);
+          (!explicitSingleTarget || explicitSingleTarget.id === activeSession?.id) &&
+          (!activeSession || ['local', 'ssh', 'telnet', 'serial'].includes(activeSession.type));
         if (
           canRunOnActive &&
           (!restoredCommandSteps || restoredCommandSteps.length === 0) &&
@@ -1408,11 +1838,11 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
           }
         }
 
-        if (activeSession && isAutoLogAiEnabled()) {
+        if (effectiveSingleSession && isAutoLogAiEnabled()) {
           appendSessionLog(
-            activeSession.id,
-            activeSession.name,
-            activeSession.host,
+            effectiveSingleSession.id,
+            effectiveSingleSession.name,
+            effectiveSingleSession.host,
             `[AI PLAN] (Copilot)\n${restoredReply}\n`
           );
         }
@@ -1444,8 +1874,10 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
       skills,
       messages,
       activeSession,
+      selectedTargets,
       aiConfig,
       buildTerminalContextText,
+      buildIsolatedContextForTarget,
       approvalMode,
       lang,
       t,
@@ -2038,6 +2470,34 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
 
         <div className="flex items-center gap-1">
           <button
+            type="button"
+            onClick={() => {
+              if (messages.length < 4) return;
+              const keepCount = messages.length >= 6 ? 4 : 2;
+              const earlier = messages.slice(0, -keepCount);
+              const recent = messages.slice(-keepCount);
+              const digestMsg: CopilotChatMessage = {
+                id: `compact-${Date.now()}`,
+                role: 'assistant',
+                content: buildCompactCopilotDigestText(earlier, lang),
+                timestamp: Date.now(),
+              };
+              setMessages([digestMsg, ...recent]);
+              showToast(
+                t('copilot_compacted_toast').replace('{count}', String(earlier.length))
+              );
+            }}
+            disabled={messages.length < 4 || isThinking}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-300 hover:bg-slate-800/80 disabled:opacity-35 transition-colors cursor-pointer"
+            title={
+              messages.length < 4
+                ? t('copilot_compact_history_need_more').replace('{count}', String(messages.length))
+                : t('copilot_compact_history_tip')
+            }
+          >
+            <ListCollapse className="w-4 h-4" />
+          </button>
+          <button
             onClick={handleExportPostMortem}
             disabled={messages.length === 0}
             className="p-1.5 rounded-lg text-slate-400 hover:text-sky-300 hover:bg-slate-800/80 disabled:opacity-35 transition-colors cursor-pointer"
@@ -2130,9 +2590,9 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
         </div>
 
         {/* Synchronized Global Approval Policy Bar (Manual / Safe Auto / Full Auto) */}
-        <div className="flex items-center justify-between rounded-lg bg-slate-950/90 border border-slate-800/90 px-2 py-1">
-          <span className="text-[10px] text-slate-400 font-medium">{t('approval_label')}:</span>
-          <div className="flex items-center gap-1">
+        <div className="flex items-center gap-2 rounded-lg bg-slate-950/90 border border-slate-800/90 px-2.5 py-1">
+          <span className="text-[10px] text-slate-400 font-medium shrink-0">{t('approval_label')}:</span>
+          <div className="inline-flex items-center gap-1 bg-slate-900/75 p-0.5 rounded-md border border-slate-800/80">
             <button
               type="button"
               onClick={() => handleSetApprovalRule('manual')}
@@ -2225,6 +2685,21 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
                   : 'bg-slate-900/65 border-slate-800/90 mr-1 text-slate-200'
               }`}
             >
+              {/* Target Session Pills (single `@` target or multi-session batch badges) */}
+              {m.targetLabels && m.targetLabels.length > 0 && (
+                <div className="flex flex-wrap gap-1 mb-2">
+                  {m.targetLabels.map((lbl, tIdx) => (
+                    <span
+                      key={`tg-${tIdx}`}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-indigo-500/15 border border-indigo-500/35 text-indigo-300 font-mono"
+                    >
+                      <AtSign className="w-2.5 h-2.5 shrink-0" />
+                      <span className="truncate max-w-[180px]">{lbl}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+
               {/* Badges for Skill & Knowledge Base */}
               {(m.matchedSkill || (m.kbHits && m.kbHits.length > 0)) && (
                 <div className="flex flex-wrap gap-1.5 mb-2">
@@ -2302,29 +2777,186 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
               )}
 
               {/* Full GitHub-Flavored Markdown & Approval-Hooked Code Blocks */}
-              <MarkdownRenderer
-                content={m.content}
-                renderCodeBlock={(codeBody, langTag, blockIdx) => {
-                  const cardKey = `${m.id}-code-${blockIdx}`;
-                  return (
-                    <CopilotCodeBlockCard
-                      cardKey={cardKey}
-                      codeBody={codeBody}
-                      langTag={langTag}
-                      isAssistant={m.role === 'assistant'}
-                      isRunnableSession={isRunnableSession}
-                      approvalMode={approvalMode}
-                      tracker={cmdTrackers[cardKey]}
-                      onStartRunWithApproval={handleStartRunWithApproval}
-                      onApprovePendingCmd={handleApprovePendingCmd}
-                      onRejectPendingCmd={handleRejectPendingCmd}
-                      onToggleOutput={handleToggleOutput}
-                      onInsertInTerminal={onInsertInTerminal}
-                      onOpenFileDiff={onOpenFileDiff}
-                    />
-                  );
-                }}
-              />
+              {m.batchResults && m.batchResults.length > 0 ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-indigo-200">
+                    <span className="flex items-center gap-1.5">
+                      <Server className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                      <span>{m.content}</span>
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {m.batchResults.map((run) => {
+                      const runKey = `${m.id}:${run.requestId}`;
+                      const isExpanded = expandedBatchKeys[runKey] ?? true;
+                      return (
+                        <div
+                          key={run.requestId}
+                          className={`rounded-xl border overflow-hidden ${
+                            run.status === 'error'
+                              ? 'border-rose-500/40 bg-rose-950/15'
+                              : run.status === 'cancelled'
+                              ? 'border-amber-500/35 bg-amber-950/10'
+                              : 'border-slate-800/90 bg-[#070d1b]'
+                          }`}
+                        >
+                          <div className="px-2.5 py-1.5 flex items-center justify-between gap-2 bg-slate-950/60 border-b border-slate-800/70">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedBatchKeys((prev) => ({
+                                  ...prev,
+                                  [runKey]: !isExpanded,
+                                }))
+                              }
+                              className="flex items-center gap-1.5 min-w-0 text-left cursor-pointer"
+                            >
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                  run.isOpen ? 'bg-emerald-400' : 'bg-slate-500'
+                                }`}
+                              />
+                              <span className="font-mono font-semibold text-[11px] text-slate-100 truncate">
+                                {run.sessionName}
+                              </span>
+                              {run.host && !run.sessionName.includes(run.host) && (
+                                <span className="font-mono text-[10px] text-slate-400 truncate">
+                                  @{run.host}
+                                </span>
+                              )}
+                              <span
+                                className={`px-1.5 py-0 rounded text-[9px] border shrink-0 ${
+                                  run.status === 'completed'
+                                    ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                                    : run.status === 'error'
+                                    ? 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                                    : 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                                }`}
+                              >
+                                {run.status === 'completed'
+                                  ? t('copilot_batch_status_ok')
+                                  : run.status === 'error'
+                                  ? t('copilot_batch_status_error')
+                                  : t('copilot_batch_status_cancelled')}
+                              </span>
+                            </button>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              {onOpenTargetSession && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenTargetSession({
+                                      id: run.targetId,
+                                      savedId: run.savedId,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-[10px] text-sky-300 cursor-pointer"
+                                >
+                                  <ExternalLink className="w-2.5 h-2.5" />
+                                  <span>
+                                    {run.isOpen
+                                      ? t('copilot_batch_switch_tab_btn')
+                                      : t('copilot_batch_open_tab_btn')}
+                                  </span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedBatchKeys((prev) => ({
+                                    ...prev,
+                                    [runKey]: !isExpanded,
+                                  }))
+                                }
+                                className="p-0.5 text-slate-400 hover:text-white cursor-pointer"
+                              >
+                                {isExpanded ? (
+                                  <ChevronUp className="w-3 h-3" />
+                                ) : (
+                                  <ChevronDown className="w-3 h-3" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          {isExpanded && (
+                            <div className="p-2.5 space-y-2">
+                              {run.commandSteps &&
+                                run.commandSteps.length > 0 &&
+                                renderCommandStepsPanel(run.commandSteps, false)}
+                              {run.toolSteps &&
+                                run.toolSteps.length > 0 &&
+                                renderToolStepsTimeline(run.toolSteps, false)}
+                              {run.error ? (
+                                <div className="text-[11px] text-rose-300 font-mono">
+                                  {run.error}
+                                </div>
+                              ) : (
+                                <MarkdownRenderer
+                                  content={run.reply}
+                                  renderCodeBlock={(codeBody, langTag, blockIdx) => {
+                                    const cardKey = `${m.id}-${run.requestId}-code-${blockIdx}`;
+                                    return (
+                                      <CopilotCodeBlockCard
+                                        cardKey={cardKey}
+                                        codeBody={codeBody}
+                                        langTag={langTag}
+                                        isAssistant={true}
+                                        isRunnableSession={run.isOpen}
+                                        approvalMode={approvalMode}
+                                        tracker={cmdTrackers[cardKey]}
+                                        onStartRunWithApproval={handleStartRunWithApproval}
+                                        onApprovePendingCmd={handleApprovePendingCmd}
+                                        onRejectPendingCmd={handleRejectPendingCmd}
+                                        onToggleOutput={handleToggleOutput}
+                                        onInsertInTerminal={(cmd) =>
+                                          onInsertInTerminal(cmd, run.targetId)
+                                        }
+                                        onOpenFileDiff={onOpenFileDiff}
+                                      />
+                                    );
+                                  }}
+                                />
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <MarkdownRenderer
+                  content={m.content}
+                  renderCodeBlock={(codeBody, langTag, blockIdx) => {
+                    const cardKey = `${m.id}-code-${blockIdx}`;
+                    return (
+                      <CopilotCodeBlockCard
+                        cardKey={cardKey}
+                        codeBody={codeBody}
+                        langTag={langTag}
+                        isAssistant={m.role === 'assistant'}
+                        isRunnableSession={
+                          m.targetSessionId
+                            ? m.targetSessionId === activeSession?.id && isRunnableSession
+                            : isRunnableSession
+                        }
+                        approvalMode={approvalMode}
+                        tracker={cmdTrackers[cardKey]}
+                        onStartRunWithApproval={handleStartRunWithApproval}
+                        onApprovePendingCmd={handleApprovePendingCmd}
+                        onRejectPendingCmd={handleRejectPendingCmd}
+                        onToggleOutput={handleToggleOutput}
+                        onInsertInTerminal={(cmd) =>
+                          onInsertInTerminal(cmd, m.targetSessionId)
+                        }
+                        onOpenFileDiff={onOpenFileDiff}
+                      />
+                    );
+                  }}
+                />
+              )}
 
               {/* Staged Side-by-Side File Diff Cards */}
               {m.proposedFileEdits && m.proposedFileEdits.length > 0 && (
@@ -2362,26 +2994,322 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
           ))
         )}
 
-        {/* Live Thinking, Streaming Markdown & Real-Time Command / Tool Approval Card */}
+        {/* Live Thinking, Streaming Markdown, Multi-Host Batch Cards & Real-Time Approval */}
         {isThinking && (
           <div className="rounded-2xl p-3 bg-slate-900/65 border border-slate-800/90 text-xs space-y-2">
-            {liveCmdSteps.length > 0 && renderCommandStepsPanel(liveCmdSteps, true)}
-            {liveToolSteps.length > 0 && renderToolStepsTimeline(liveToolSteps, true)}
-            {liveStreamReply && (
-              <div className="select-text">
-                <MarkdownRenderer content={liveStreamReply} />
+            {liveBatchRuns.length > 0 ? (
+              <div className="space-y-2">
+                <div className="flex items-center gap-2 text-indigo-300 font-medium">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>
+                    {t('copilot_batch_running_header')
+                      .replace('{count}', String(liveBatchRuns.length))
+                      .replace(
+                        '{done}',
+                        String(liveBatchRuns.filter((r) => r.status !== 'running').length)
+                      )}
+                  </span>
+                </div>
+                {liveBatchRuns.map((run) => (
+                  <div
+                    key={run.requestId}
+                    className="rounded-xl border border-slate-800/90 bg-[#070d1b] p-2.5 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {run.status === 'running' ? (
+                          <Loader2 className="w-3 h-3 text-indigo-400 animate-spin shrink-0" />
+                        ) : run.status === 'completed' ? (
+                          <Check className="w-3 h-3 text-emerald-400 shrink-0" />
+                        ) : (
+                          <XCircle className="w-3 h-3 text-rose-400 shrink-0" />
+                        )}
+                        <span className="font-mono font-semibold text-[11px] text-white truncate">
+                          {run.sessionName}
+                        </span>
+                        {run.host && !run.sessionName.includes(run.host) && (
+                          <span className="font-mono text-[10px] text-slate-400 truncate">
+                            @{run.host}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[10px] px-1.5 py-0 rounded bg-slate-900 border border-slate-700/80 text-slate-300">
+                        {run.status === 'running'
+                          ? t('copilot_batch_status_running')
+                          : run.status === 'completed'
+                          ? t('copilot_batch_status_ok')
+                          : run.status === 'cancelled'
+                          ? t('copilot_batch_status_cancelled')
+                          : t('copilot_batch_status_error')}
+                      </span>
+                    </div>
+                    {run.commandSteps &&
+                      run.commandSteps.length > 0 &&
+                      renderCommandStepsPanel(run.commandSteps, true)}
+                    {run.toolSteps &&
+                      run.toolSteps.length > 0 &&
+                      renderToolStepsTimeline(run.toolSteps, true)}
+                    {run.reply && (
+                      <div className="select-text text-[11px]">
+                        <MarkdownRenderer content={run.reply} />
+                      </div>
+                    )}
+                    {run.error && (
+                      <div className="text-[11px] text-rose-300 font-mono">{run.error}</div>
+                    )}
+                  </div>
+                ))}
               </div>
+            ) : (
+              <>
+                {liveCmdSteps.length > 0 && renderCommandStepsPanel(liveCmdSteps, true)}
+                {liveToolSteps.length > 0 && renderToolStepsTimeline(liveToolSteps, true)}
+                {liveStreamReply && (
+                  <div className="select-text">
+                    <MarkdownRenderer content={liveStreamReply} />
+                  </div>
+                )}
+                <div className="text-slate-400 flex items-center gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400 shrink-0" />
+                  <span>{liveStreamReply ? t('rec_ai_streaming') : t('copilot_thinking')}</span>
+                </div>
+              </>
             )}
-            <div className="text-slate-400 flex items-center gap-2">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400 shrink-0" />
-              <span>{liveStreamReply ? t('rec_ai_streaming') : t('copilot_thinking')}</span>
-            </div>
           </div>
         )}
       </div>
 
       {/* Composer */}
       <div className="p-3 border-t border-slate-800/80 bg-slate-950/80 relative">
+        {/* `@` Inline Session Mention Autocomplete Popover */}
+        {isAtMentionPopupVisible && !showTargetPicker && (
+          <div className="absolute bottom-full left-3 right-3 mb-2 max-h-60 overflow-y-auto rounded-xl border border-indigo-500/40 bg-[#0c1220] shadow-2xl z-50 p-1.5 space-y-0.5">
+            <div className="px-2 py-1 text-[10px] text-slate-400 border-b border-slate-800/80 mb-1 flex items-center justify-between">
+              <span>{t('copilot_at_picker_title')}</span>
+              <span className="font-mono text-indigo-300">Tab / Enter</span>
+            </div>
+            {visibleMentionTargets.map((item, idx) => {
+              const isHighlighted = idx === selectedMentionIdx;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onMouseEnter={() => setSelectedMentionIdx(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applyAtMentionTarget(item);
+                  }}
+                  className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors ${
+                    isHighlighted
+                      ? 'bg-indigo-600/25 border border-indigo-500/45 text-white'
+                      : 'border border-transparent text-slate-200 hover:bg-slate-800/80'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                        item.isOpen ? 'bg-emerald-400' : 'bg-slate-500'
+                      }`}
+                    />
+                    <span className="font-medium truncate">{item.name}</span>
+                    {item.host && !item.name.includes(item.host) && (
+                      <span className="font-mono text-[10px] text-slate-400 truncate">
+                        {item.host}
+                      </span>
+                    )}
+                  </div>
+                  <span
+                    className={`px-1.5 py-0 rounded text-[9px] border shrink-0 ${
+                      item.isOpen
+                        ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    {item.isOpen ? t('copilot_at_badge_open') : t('copilot_at_badge_saved')}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Explicit `@` Multi-Session Picker Popover (Open + Saved Unopened Sessions) */}
+        {showTargetPicker && (
+          <div
+            ref={targetPickerRef}
+            className="absolute bottom-full left-3 right-3 mb-2 max-h-72 flex flex-col rounded-xl border border-slate-700/90 bg-[#0c1220] shadow-2xl z-50 overflow-hidden"
+          >
+            <div className="px-2.5 py-2 border-b border-slate-800/90 flex items-center justify-between gap-2 bg-slate-950/70">
+              <span className="text-[11px] font-semibold text-slate-200 flex items-center gap-1.5">
+                <AtSign className="w-3.5 h-3.5 text-indigo-400" />
+                <span>{t('copilot_at_picker_title')}</span>
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const openIds = targetCatalog.filter((x) => x.isOpen).map((x) => x.id);
+                    setSelectedTargetIds(openIds);
+                  }}
+                  className="px-1.5 py-0.5 rounded border border-indigo-500/35 bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 text-[10px] cursor-pointer"
+                >
+                  {t('copilot_at_select_all_open')}
+                </button>
+                {selectedTargets.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTargetIds([])}
+                    className="px-1.5 py-0.5 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-rose-300 text-[10px] cursor-pointer"
+                  >
+                    {t('copilot_at_clear_targets')}
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="p-2 border-b border-slate-800/80">
+              <input
+                type="text"
+                value={targetPickerSearch}
+                onChange={(e) => setTargetPickerSearch(e.target.value)}
+                placeholder={t('copilot_at_picker_search')}
+                className="w-full px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500/60 outline-none text-[11px] text-slate-200 placeholder-slate-500"
+              />
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-2 custom-scrollbar">
+              {(() => {
+                const filtered = filterCopilotTargets(targetCatalog, targetPickerSearch);
+                const openList = filtered.filter((x) => x.isOpen);
+                const savedList = filtered.filter((x) => !x.isOpen);
+                if (filtered.length === 0) {
+                  return (
+                    <div className="py-4 text-center text-[11px] text-slate-500">
+                      {t('copilot_at_no_matches')}
+                    </div>
+                  );
+                }
+                return (
+                  <>
+                    {openList.length > 0 && (
+                      <div className="space-y-0.5">
+                        <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-400/90">
+                          {t('copilot_at_section_open')} ({openList.length})
+                        </div>
+                        {openList.map((item) => {
+                          const checked = selectedTargetIdSet.has(item.id);
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => toggleTargetSession(item)}
+                              className={`w-full px-2 py-1.5 rounded-lg text-left text-[11px] flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                                checked
+                                  ? 'bg-indigo-600/25 border border-indigo-500/50 text-white'
+                                  : 'border border-transparent text-slate-300 hover:bg-slate-800/80'
+                              }`}
+                            >
+                              <span className="flex items-center gap-2 min-w-0">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                                <span className="font-medium truncate">{item.name}</span>
+                                {item.host && !item.name.includes(item.host) && (
+                                  <span className="font-mono text-[10px] text-slate-400 truncate">
+                                    {item.host}
+                                  </span>
+                                )}
+                              </span>
+                              {checked && <Check className="w-3.5 h-3.5 text-indigo-300 shrink-0" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {savedList.length > 0 && (
+                      <div className="space-y-0.5">
+                        <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                          {t('copilot_at_section_saved')} ({savedList.length})
+                        </div>
+                        {savedList.map((item) => {
+                          const checked = selectedTargetIdSet.has(item.id);
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => toggleTargetSession(item)}
+                              className={`w-full px-2 py-1.5 rounded-lg text-left text-[11px] flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                                checked
+                                  ? 'bg-indigo-600/25 border border-indigo-500/50 text-white'
+                                  : 'border border-transparent text-slate-300 hover:bg-slate-800/80'
+                              }`}
+                            >
+                              <span className="flex items-center gap-2 min-w-0">
+                                <span className="w-1.5 h-1.5 rounded-full bg-slate-500 shrink-0" />
+                                <span className="font-medium truncate">{item.name}</span>
+                                {item.host && !item.name.includes(item.host) && (
+                                  <span className="font-mono text-[10px] text-slate-400 truncate">
+                                    {item.host}
+                                  </span>
+                                )}
+                              </span>
+                              {checked && <Check className="w-3.5 h-3.5 text-indigo-300 shrink-0" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+            <div className="px-2.5 py-1.5 border-t border-slate-800/80 bg-slate-950/70 text-[10px] text-slate-400">
+              {t('copilot_batch_no_cross_talk_hint')}
+            </div>
+          </div>
+        )}
+
+        {/* Pinned Multi-Session Target Capsules */}
+        {selectedTargets.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 mb-2">
+            {selectedTargets.length >= 2 && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 text-[10px] font-semibold">
+                <Server className="w-2.5 h-2.5" />
+                <span>
+                  {t('copilot_batch_mode_pill').replace(
+                    '{count}',
+                    String(selectedTargets.length)
+                  )}
+                </span>
+              </span>
+            )}
+            {selectedTargets.map((tg) => (
+              <span
+                key={tg.id}
+                className="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-full bg-slate-900 border border-indigo-500/35 text-[10px] text-slate-200 font-mono max-w-[200px]"
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    tg.isOpen ? 'bg-emerald-400' : 'bg-slate-500'
+                  }`}
+                />
+                <span className="truncate">{formatCopilotTargetLabel(tg)}</span>
+                <button
+                  type="button"
+                  onClick={() => toggleTargetSession(tg)}
+                  className="p-0.5 rounded-full hover:bg-slate-800 text-slate-400 hover:text-rose-300 cursor-pointer shrink-0"
+                  aria-label={t('close')}
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              </span>
+            ))}
+            <button
+              type="button"
+              onClick={() => setSelectedTargetIds([])}
+              className="text-[10px] text-slate-400 hover:text-rose-300 px-1 cursor-pointer"
+            >
+              {t('copilot_at_clear_targets')}
+            </button>
+          </div>
+        )}
+
         {isSkillsPopupVisible && (
           <div
             ref={skillsMenuRef}
@@ -2540,10 +3468,44 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
             value={input}
             onChange={(e) => {
               setInput(e.target.value);
+              setCursorPos(e.target.selectionStart ?? e.target.value.length);
               setSlashDismissed(false);
+              setAtMentionDismissed(false);
+              setSelectedMentionIdx(0);
+            }}
+            onClick={(e) => {
+              setCursorPos(e.currentTarget.selectionStart ?? input.length);
+            }}
+            onKeyUp={(e) => {
+              setCursorPos(e.currentTarget.selectionStart ?? input.length);
             }}
             onPaste={handlePaste}
             onKeyDown={(e) => {
+              if (isAtMentionPopupVisible) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setSelectedMentionIdx((prev) => (prev + 1) % visibleMentionTargets.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setSelectedMentionIdx(
+                    (prev) => (prev - 1 + visibleMentionTargets.length) % visibleMentionTargets.length
+                  );
+                  return;
+                }
+                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                  e.preventDefault();
+                  const picked = visibleMentionTargets[selectedMentionIdx] || visibleMentionTargets[0];
+                  if (picked) applyAtMentionTarget(picked);
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setAtMentionDismissed(true);
+                  return;
+                }
+              }
               if (isSkillsPopupVisible) {
                 if (e.key === 'ArrowDown') {
                   e.preventDefault();
@@ -2596,6 +3558,29 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
                 aria-label={t('ai_attach_btn')}
               >
                 <Paperclip className="w-3.5 h-3.5" />
+              </button>
+              <button
+                ref={targetBtnRef}
+                type="button"
+                onClick={() => {
+                  setShowSkillsMenu(false);
+                  setShowModelMenu(false);
+                  setShowTargetPicker((v) => !v);
+                }}
+                className={`inline-flex items-center gap-0.5 px-1.5 py-1 rounded-lg transition-colors cursor-pointer shrink-0 ${
+                  showTargetPicker || selectedTargets.length > 0
+                    ? 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40'
+                    : 'hover:bg-slate-800/80 text-cyan-400 hover:text-cyan-300 border border-transparent'
+                }`}
+                title={t('copilot_at_targets_tip')}
+                aria-label={t('copilot_at_targets_btn')}
+              >
+                <AtSign className="w-3.5 h-3.5" />
+                {selectedTargets.length > 0 && (
+                  <span className="text-[10px] font-mono font-semibold">
+                    {selectedTargets.length}
+                  </span>
+                )}
               </button>
               <button
                 ref={skillsBtnRef}

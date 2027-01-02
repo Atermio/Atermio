@@ -2767,11 +2767,7 @@ pub fn get_session_command_history(sess: Option<&RemoteSessionConfig>) -> Vec<St
                 let mut list: Vec<String> = Vec::new();
                 for line in out.lines() {
                     let t = line.trim();
-                    if t.is_empty()
-                        || t.contains("__ATERMIO_")
-                        || t.starts_with("shopt -s expand_aliases")
-                        || t.starts_with("export HISTFILE=")
-                    {
+                    if local_shell::is_atermio_internal_history_line(t) {
                         continue;
                     }
                     if list.last().map(|last| last != t).unwrap_or(true) {

@@ -42,6 +42,7 @@ export interface PortablePreferences {
   rightClickAction?: 'smart' | 'paste' | 'menu';
   closeToTray?: boolean;
   modernProgressBar?: boolean;
+  telemetryEnabled?: boolean;
   approvalMode?: string;
   privacyMaskingEnabled?: boolean;
   autoLog?: boolean;
@@ -241,6 +242,7 @@ export function collectPortablePreferences(): PortablePreferences {
     rightClickAction,
     closeToTray: readBoolPref('atermio_close_to_tray'),
     modernProgressBar: readBoolPref('atermio_modern_progress_bar'),
+    telemetryEnabled: readBoolPref('atermio_telemetry_enabled'),
     approvalMode: readRawString('atermio_approval_mode'),
     privacyMaskingEnabled: readBoolPref('atermio_privacy_masking_enabled'),
     autoLog: readBoolPref('atermio_auto_log'),
@@ -432,6 +434,16 @@ export function applyPortablePreferences(
   }
   if (typeof prefs.modernProgressBar === 'boolean') {
     safeSet('atermio_modern_progress_bar', prefs.modernProgressBar ? 'true' : 'false');
+  }
+  if (typeof prefs.telemetryEnabled === 'boolean') {
+    safeSet('atermio_telemetry_enabled', prefs.telemetryEnabled ? 'true' : 'false');
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('atermio-telemetry-prefs-updated', {
+          detail: { enabled: prefs.telemetryEnabled },
+        })
+      );
+    }
   }
   if (typeof prefs.approvalMode === 'string' && prefs.approvalMode.trim()) {
     safeSet('atermio_approval_mode', prefs.approvalMode);

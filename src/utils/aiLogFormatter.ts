@@ -160,3 +160,166 @@ export function formatAiPlanLog(
 
   return `${lines.join('\n')}\n`;
 }
+
+const LOG_ENTRY_AI_RE = /^(?:\[[^\]]+\]\s*)?\[(AI PROMPT|AI PLAN|AI REVIEW)\](.*)$/i;
+const LOG_ENTRY_CMD_RE = /^\[(\d{1,2}:\d{2}:\d{2}(?:\s*[AP]M)?)\]\s+(.*)$/;
+const STRUCTURED_LABEL_RE =
+  /^(Goal|Executed Command|Summary|Details Table|Diagnostic Analysis|Recommendation|Suggested Next Command|Suggested Command|Risk Reason|Explanation|Tool Steps|KB References|Knowledge Base):(.*)$/;
+
+function stripLogAnsi(text: string): string {
+  return text
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+}
+
+/**
+ * Converts a mixed Atermio session audit log (combining timestamped CLI command blocks and
+ * `[AI PROMPT]` / `[AI PLAN]` / `[AI REVIEW]` Markdown sections) into clean GitHub-Flavored
+ * Markdown so AI tables, lists, headings, and code blocks render richly while raw terminal
+ * command outputs preserve monospace alignment inside fenced blocks.
+ */
+export function formatSessionLogForMarkdown(rawLog: string): string {
+  if (!rawLog || !rawLog.trim()) return '';
+  const clean = stripLogAnsi(rawLog).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const lines = clean.split('\n');
+
+  const hasStructuredLogMarkers = lines.some(
+    (l) => LOG_ENTRY_AI_RE.test(l.trim()) || LOG_ENTRY_CMD_RE.test(l.trim())
+  );
+  if (!hasStructuredLogMarkers) {
+    return clean;
+  }
+
+  type Section =
+    | { kind: 'ai'; tag: string; headerTail: string; lines: string[] }
+    | { kind: 'cmd'; timestamp: string; commandLine: string; lines: string[] }
+    | { kind: 'raw'; lines: string[] };
+
+  const sections: Section[] = [];
+  let current: Section | null = null;
+  let insideFence = false;
+
+  const pushCurrent = () => {
+    if (current) sections.push(current);
+    current = null;
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (current?.kind === 'ai' && trimmed.startsWith('```')) {
+      insideFence = !insideFence;
+      current.lines.push(line);
+      continue;
+    }
+
+    if (!insideFence) {
+      const aiMatch = trimmed.match(LOG_ENTRY_AI_RE);
+      if (aiMatch) {
+        pushCurrent();
+        current = {
+          kind: 'ai',
+          tag: aiMatch[1].toUpperCase(),
+          headerTail: (aiMatch[2] || '').trim(),
+          lines: [],
+        };
+        continue;
+      }
+
+      const cmdMatch = trimmed.match(LOG_ENTRY_CMD_RE);
+      if (cmdMatch) {
+        pushCurrent();
+        current = {
+          kind: 'cmd',
+          timestamp: cmdMatch[1],
+          commandLine: cmdMatch[2],
+          lines: [],
+        };
+        continue;
+      }
+    }
+
+    if (!current) {
+      if (!trimmed) continue;
+      current = { kind: 'raw', lines: [line] };
+    } else {
+      current.lines.push(line);
+    }
+  }
+  pushCurrent();
+
+  const mdParts: string[] = [];
+  for (const sec of sections) {
+    if (sec.kind === 'ai') {
+      const heading = sec.headerTail ? `### [${sec.tag}] ${sec.headerTail}` : `### [${sec.tag}]`;
+      if (sec.tag === 'AI PROMPT') {
+        const body = [sec.headerTail, ...sec.lines].map((s) => s.trim()).filter(Boolean).join('\n');
+        mdParts.push(`> **AI PROMPT**: ${body}`);
+        continue;
+      }
+
+      let bodyFence = false;
+      const formattedBody: string[] = [];
+      for (const rawLine of sec.lines) {
+        const t = rawLine.trim();
+        if (t.startsWith('```')) {
+          bodyFence = !bodyFence;
+          formattedBody.push(rawLine);
+          continue;
+        }
+        if (bodyFence) {
+          formattedBody.push(rawLine);
+          continue;
+        }
+        const lbl = rawLine.match(STRUCTURED_LABEL_RE);
+        if (lbl) {
+          const val = lbl[2].trim();
+          if (formattedBody.length > 0 && formattedBody[formattedBody.length - 1] !== '') {
+            formattedBody.push('');
+          }
+          if (
+            (lbl[1] === 'Executed Command' ||
+              lbl[1] === 'Suggested Next Command' ||
+              lbl[1] === 'Suggested Command') &&
+            val
+          ) {
+            formattedBody.push(`**${lbl[1]}**: \`${val.replace(/`/g, '\\`')}\``);
+          } else {
+            formattedBody.push(val ? `**${lbl[1]}**: ${val}` : `**${lbl[1]}**:`);
+          }
+          formattedBody.push('');
+          continue;
+        }
+        // Ensure a blank line precedes the start of a Markdown pipe table
+        if (
+          t.startsWith('|') &&
+          formattedBody.length > 0 &&
+          formattedBody[formattedBody.length - 1] !== '' &&
+          !formattedBody[formattedBody.length - 1].trim().startsWith('|')
+        ) {
+          formattedBody.push('');
+        }
+        formattedBody.push(rawLine);
+      }
+
+      const bodyText = formattedBody.join('\n').trim();
+      mdParts.push(bodyText ? `${heading}\n\n${bodyText}` : heading);
+    } else if (sec.kind === 'cmd') {
+      const header = `#### \`[${sec.timestamp}]\` \`${sec.commandLine.replace(/`/g, '\\`')}\``;
+      const outBody = sec.lines.join('\n').trimEnd();
+      if (outBody.trim()) {
+        const safeFence = outBody.includes('```') ? '~~~~' : '```';
+        mdParts.push(`${header}\n\n${safeFence}text\n${outBody}\n${safeFence}`);
+      } else {
+        mdParts.push(header);
+      }
+    } else {
+      const text = sec.lines.join('\n').trim();
+      if (text) {
+        const safeFence = text.includes('```') ? '~~~~' : '```';
+        mdParts.push(`${safeFence}text\n${text}\n${safeFence}`);
+      }
+    }
+  }
+
+  return mdParts.join('\n\n---\n\n');
+}
