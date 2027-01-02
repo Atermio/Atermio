@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { formatAiPlanLog, formatAiReviewCopyText, formatAiReviewLog } from '../aiLogFormatter';
+import {
+  formatAiPlanLog,
+  formatAiReviewCopyText,
+  formatAiReviewLog,
+  formatSessionLogForMarkdown,
+} from '../aiLogFormatter';
 import type { AiSuggestion, ExecutionReview } from '../../types';
 
 describe('aiLogFormatter', () => {
@@ -81,5 +86,64 @@ describe('aiLogFormatter', () => {
     expect(log).toContain('- [ok] read_remote_file (/etc/ssh/sshd_config.d/50-redhat.conf): Found ChallengeResponseAuthentication no on line 10');
     expect(log).toContain('KB References: rhel9-ssh-2fa.md');
     expect(log).toContain('Suggested Command: $ sshd -t && systemctl reload sshd');
+  });
+
+  it('converts MySQL ASCII box tables, psql pipe tables, and structured DevOps outputs inside session logs into GFM Markdown tables', () => {
+    const rawLog = [
+      "[14:53:52] mysql> SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='aitest' AND TABLE_NAME='random_data';",
+      '+-------------+-------------+-------------+----------------+----------------+',
+      '| COLUMN_NAME | COLUMN_TYPE | IS_NULLABLE | COLUMN_DEFAULT | EXTRA          |',
+      '+-------------+-------------+-------------+----------------+----------------+',
+      '| id          | int         | NO          | NULL           | auto_increment |',
+      '| name        | varchar(50) | NO          | NULL           |                |',
+      '+-------------+-------------+-------------+----------------+----------------+',
+      '4 rows in set (0.00 sec)',
+      '',
+      '[14:54:00] postgres=# \\l',
+      '   Name    |  Owner   | Encoding',
+      '-----------+----------+----------',
+      ' postgres  | postgres | UTF8',
+      ' app_prod  | ops      | UTF8',
+      '(2 rows)',
+      '',
+      '[14:54:10] $ df -h',
+      'Filesystem      Size  Used Avail Use% Mounted on',
+      '/dev/sda1        50G   12G   38G  24% /',
+    ].join('\n');
+
+    const md = formatSessionLogForMarkdown(rawLog);
+    expect(md).toContain('| COLUMN_NAME | COLUMN_TYPE | IS_NULLABLE | COLUMN_DEFAULT | EXTRA |');
+    expect(md).toContain('| id | int | NO | NULL | auto_increment |');
+    expect(md).toContain('| name | varchar(50) | NO | NULL |  |');
+    expect(md).toContain('4 rows in set (0.00 sec)');
+    expect(md).toContain('| Name | Owner | Encoding |');
+    expect(md).toContain('| app_prod | ops | UTF8 |');
+    expect(md).toContain('| Filesystem | Size | Used | Avail | Use% | Mounted on |');
+    expect(md).toContain('| /dev/sda1 | 50G | 12G | 38G | 24% | / |');
+  });
+
+  it('handles Chinese 12-hour timestamps and preserves all lines for compound shell commands', () => {
+    const rawLog = [
+      '[下午2:53:52] mysql> SHOW DATABASES;',
+      '+--------------------+',
+      '| Database           |',
+      '+--------------------+',
+      '| information_schema |',
+      '| aitest             |',
+      '+--------------------+',
+      '2 rows in set (0.00 sec)',
+      '',
+      '[下午2:54:00] $ df -hT /opt && vgs rl -o vg_name,vg_free',
+      'Filesystem          Type  Size  Used Avail Use% Mounted on',
+      '/dev/mapper/rl-root xfs    70G  8.7G   62G  13% /',
+      '  VG   VFree',
+      '  rl  20.54g',
+    ].join('\n');
+
+    const md = formatSessionLogForMarkdown(rawLog);
+    expect(md).toContain('| Database |\n| --- |\n| information_schema |\n| aitest |');
+    // Compound `&&` command must not drop `vgs` output lines
+    expect(md).toContain('VG   VFree');
+    expect(md).toContain('20.54g');
   });
 });

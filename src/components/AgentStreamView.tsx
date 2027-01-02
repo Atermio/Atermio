@@ -3772,15 +3772,9 @@ export const AgentStreamView: React.FC<AgentStreamViewProps> = ({
       recordSharedGhostHistory(historyEntry, isSwitch);
     }
 
-    // Sync local command into native PowerShell/Unix shell history.
-    // For SSH sessions, `run_ssh_command_streaming` already records `history -s` / `~/.bash_history`
-    // inline in the same round-trip, avoiding a redundant mutex-contending SSH probe!
-    if (session.type === 'local') {
-      invoke('append_native_command_history', {
-        session: null,
-        command: actualCmd,
-      }).catch(ignoreNonFatal('AgentStreamView'));
-    }
+    // Native shell history persistence for local commands is handled inline by the backend
+    // runners (`unified_pty_run_command`, `run_local_command_streaming`, `spawn_pty_command`)
+    // and for SSH sessions by `run_ssh_command_streaming`, avoiding duplicate concurrent writes.
 
     // 1. If inside active subshell (su, nested ssh), execute command in subshell PTY
     if (activeSubshellRef.current) {

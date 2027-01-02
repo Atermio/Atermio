@@ -2,9 +2,11 @@
 //! and native host shell history synchronization.
 
 use super::{kill_pid_tree, CommandOutputResult};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+static LOCAL_HISTORY_WRITE_LOCK: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
 /// Returns true when a shell history line is an internal Atermio shell-integration bootstrap
 /// or protocol marker that must never be surfaced in command history recall or persisted back.
@@ -92,6 +94,43 @@ pub fn get_local_system_history() -> Vec<String> {
     result
 }
 
+fn append_history_line_to_path(path: &std::path::Path, trimmed: &str, use_crlf: bool) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .read(true)
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+
+    let eol = if use_crlf { "\r\n" } else { "\n" };
+    let needs_leading_newline = match f.metadata() {
+        Ok(meta) if meta.len() > 0 => {
+            if f.seek(SeekFrom::End(-1)).is_ok() {
+                let mut last = [0u8; 1];
+                f.read_exact(&mut last).is_ok() && last[0] != b'\n'
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+
+    // Build a single contiguous buffer so the OS appends the full line + newline in one
+    // write call instead of `writeln!`'s split `write(cmd)` + `write("\n")` syscalls.
+    let mut payload = String::with_capacity(trimmed.len() + eol.len() * 2);
+    if needs_leading_newline {
+        payload.push_str(eol);
+    }
+    payload.push_str(trimmed);
+    payload.push_str(eol);
+    let _ = f.write_all(payload.as_bytes());
+}
+
 /// Appends local command to native history file for bidirectional sync.
 pub fn append_local_system_history(command: &str) {
     let trimmed = command.trim();
@@ -99,19 +138,24 @@ pub fn append_local_system_history(command: &str) {
         return;
     }
 
+    let mut last_write = LOCAL_HISTORY_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some((ref prev_cmd, prev_at)) = *last_write {
+        if prev_cmd == trimmed && now.duration_since(prev_at) < Duration::from_millis(500) {
+            return;
+        }
+    }
+
     #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
-            let ps_dir = std::path::PathBuf::from(appdata)
+            let ps_hist = std::path::PathBuf::from(appdata)
                 .join("Microsoft")
                 .join("Windows")
                 .join("PowerShell")
-                .join("PSReadLine");
-            let _ = std::fs::create_dir_all(&ps_dir);
-            let ps_hist = ps_dir.join("ConsoleHost_history.txt");
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(ps_hist) {
-                let _ = writeln!(f, "{}", trimmed);
-            }
+                .join("PSReadLine")
+                .join("ConsoleHost_history.txt");
+            append_history_line_to_path(&ps_hist, trimmed, true);
         }
     }
 
@@ -119,11 +163,11 @@ pub fn append_local_system_history(command: &str) {
     {
         if let Ok(home) = std::env::var("HOME") {
             let hist_path = std::path::PathBuf::from(home).join(".bash_history");
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(hist_path) {
-                let _ = writeln!(f, "{}", trimmed);
-            }
+            append_history_line_to_path(&hist_path, trimmed, false);
         }
     }
+
+    *last_write = Some((trimmed.to_string(), now));
 }
 
 /// Local persistent PowerShell / Bash channel pool entry.
@@ -520,7 +564,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::is_atermio_internal_history_line;
+    use super::{append_history_line_to_path, is_atermio_internal_history_line};
 
     #[test]
     fn filters_all_atermio_bootstrap_injections_from_history() {
@@ -536,5 +580,29 @@ mod tests {
         assert!(is_atermio_internal_history_line("stty -echo 2>/dev/null"));
         assert!(!is_atermio_internal_history_line("docker compose ps"));
         assert!(!is_atermio_internal_history_line("SELECT * FROM app_prod.users;"));
+    }
+
+    #[test]
+    fn appends_history_atomically_and_repairs_missing_trailing_newline() {
+        let dir = std::env::temp_dir().join(format!(
+            "atermio_hist_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("ConsoleHost_history.txt");
+        let _ = std::fs::create_dir_all(&dir);
+        // Simulate an existing file without a trailing newline
+        std::fs::write(&path, "whoami").expect("write seed");
+
+        append_history_line_to_path(&path, "ipconfig", true);
+        append_history_line_to_path(&path, "ipconfig /all", true);
+
+        let content = std::fs::read_to_string(&path).expect("read back");
+        assert_eq!(content, "whoami\r\nipconfig\r\nipconfig /all\r\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

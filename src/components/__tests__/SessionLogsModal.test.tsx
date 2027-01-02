@@ -154,4 +154,90 @@ describe('SessionLogsModal', () => {
       expect(screen.getByText(/Details Table:/)).toBeTruthy();
     });
   });
+
+  it('renders MySQL ASCII box tables inside command log blocks as Markdown tables', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'list_session_logs' || cmd === 'list_all_session_logs') {
+        return Promise.resolve([
+          {
+            name: 'mysql_query.log',
+            path: 'C:/Atermio/logs/mysql_query.log',
+            size: 1024,
+            modified: 1796550000,
+          },
+        ]);
+      }
+      if (cmd === 'read_session_log_content') {
+        return Promise.resolve(
+          [
+            '[14:53:52] mysql> SELECT id, name FROM users;',
+            '+----+-------+',
+            '| id | name  |',
+            '+----+-------+',
+            '|  1 | alice |',
+            '+----+-------+',
+            '1 row in set (0.00 sec)',
+          ].join('\n')
+        );
+      }
+      if (cmd === 'list_recordings') return Promise.resolve([]);
+      if (cmd === 'get_default_log_dir') return Promise.resolve('C:/Atermio/logs');
+      return Promise.resolve(null);
+    });
+
+    const { container } = render(
+      <SessionLogsModal session={demoSession} isOpen={true} onClose={vi.fn()} />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('table')).toBeTruthy();
+      expect(screen.getByText('alice')).toBeTruthy();
+      expect(container.textContent).toContain('1 row in set (0.00 sec)');
+    });
+  });
+
+  it('renders 1-column MySQL box tables (SHOW DATABASES) and tilde-fenced code blocks cleanly', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'list_session_logs' || cmd === 'list_all_session_logs') {
+        return Promise.resolve([
+          {
+            name: 'mysql_show_dbs.log',
+            path: 'C:/Atermio/logs/mysql_show_dbs.log',
+            size: 512,
+            modified: 1796550000,
+          },
+        ]);
+      }
+      if (cmd === 'read_session_log_content') {
+        return Promise.resolve(
+          [
+            '[下午2:55:00] mysql> SHOW DATABASES;',
+            '+----------+',
+            '| Database |',
+            '+----------+',
+            '| aitest   |',
+            '+----------+',
+            '1 row in set (0.00 sec)',
+            '',
+            '[下午2:55:10] $ cat snippet.md',
+            '```bash',
+            'echo hello',
+            '```',
+          ].join('\n')
+        );
+      }
+      if (cmd === 'list_recordings') return Promise.resolve([]);
+      if (cmd === 'get_default_log_dir') return Promise.resolve('C:/Atermio/logs');
+      return Promise.resolve(null);
+    });
+
+    const { container } = render(
+      <SessionLogsModal session={demoSession} isOpen={true} onClose={vi.fn()} />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('table')).toBeTruthy();
+      expect(screen.getByText('aitest')).toBeTruthy();
+      expect(container.textContent).toContain('echo hello');
+      expect(container.textContent).not.toContain('~~~~');
+    });
+  });
 });

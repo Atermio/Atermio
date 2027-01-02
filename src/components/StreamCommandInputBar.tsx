@@ -158,6 +158,62 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
     interactivePromptInfo?.type === 'password' ||
     isUnifiedSecretInput;
 
+  const [caretRange, setCaretRange] = React.useState<{ start: number; end: number }>({
+    start: input.length,
+    end: input.length,
+  });
+  const [textareaScrollTop, setTextareaScrollTop] = React.useState(0);
+  const [isComposing, setIsComposing] = React.useState(false);
+
+  const syncCaretFromDom = React.useCallback(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    const start = el.selectionStart ?? input.length;
+    const end = el.selectionEnd ?? start;
+    setCaretRange((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+    const st = el.scrollTop || 0;
+    setTextareaScrollTop((prev) => (prev === st ? prev : st));
+  }, [inputRef, input.length]);
+
+  React.useLayoutEffect(() => {
+    syncCaretFromDom();
+  }, [input, isInputFocused, syncCaretFromDom]);
+
+  React.useEffect(() => {
+    if (!isInputFocused || isPasswordMode) return;
+    const handleSelectionChange = () => {
+      if (document.activeElement === inputRef.current) {
+        syncCaretFromDom();
+      }
+    };
+    document.addEventListener('selectionchange', handleSelectionChange);
+    return () => document.removeEventListener('selectionchange', handleSelectionChange);
+  }, [isInputFocused, isPasswordMode, inputRef, syncCaretFromDom]);
+
+  const clampedCaretStart = Math.max(0, Math.min(caretRange.start, input.length));
+  const clampedCaretEnd = Math.max(clampedCaretStart, Math.min(caretRange.end, input.length));
+  const hasCollapsedSelection = clampedCaretStart === clampedCaretEnd;
+  const canShowCustomCursor =
+    !isPasswordMode &&
+    !isInputDisabled &&
+    isInputFocused &&
+    !isSubshellPasswordPrompt &&
+    !isComposing &&
+    hasCollapsedSelection &&
+    (loginPromptStage === 'idle' ||
+      loginPromptStage === 'need_setup_input' ||
+      loginPromptStage === 'need_user' ||
+      loginPromptStage === 'need_totp');
+  // Render custom terminal cursor overlay whenever input is empty, cursor style is block/underline,
+  // or steady (non-blinking) bar is selected; yield to native caret for IME or range selection.
+  const useCustomCursorOverlay =
+    canShowCustomCursor &&
+    (input === '' || appearance.cursorStyle !== 'bar' || !appearance.cursorBlink);
+  const charAtCaret = input.slice(clampedCaretStart, clampedCaretStart + 1);
+  const isCaretAtLineEnd = !charAtCaret || charAtCaret === '\n';
+  const cursorCellWidth = `${Math.max(7, Math.round(appearance.terminalFontSize * 0.6))}px`;
+  const cursorBlinkClass = appearance.cursorBlink ? 'terminal-cursor-blink' : '';
+
   const placeholderText =
     loginPromptStage === 'authenticating' || loginPromptStage === 'need_setup_input'
       ? ''
@@ -451,10 +507,24 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                 value={input}
                 disabled={isInputDisabled}
                 readOnly={isInputDisabled}
-                onFocus={onFocusInput}
+                onFocus={() => {
+                  onFocusInput();
+                  syncCaretFromDom();
+                }}
                 onBlur={onBlurInput}
-                onCompositionStart={onCompositionStart}
-                onCompositionEnd={onCompositionEnd}
+                onCompositionStart={() => {
+                  setIsComposing(true);
+                  onCompositionStart();
+                }}
+                onCompositionEnd={() => {
+                  setIsComposing(false);
+                  onCompositionEnd();
+                  requestAnimationFrame(syncCaretFromDom);
+                }}
+                onSelect={syncCaretFromDom}
+                onKeyUp={syncCaretFromDom}
+                onClick={syncCaretFromDom}
+                onScroll={syncCaretFromDom}
                 onPaste={(e) => {
                   if (isInputDisabled) return;
                   const pastedFiles = extractClipboardFiles(e.clipboardData);
@@ -465,12 +535,15 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                 }}
                 onChange={(e) => {
                   if (isInputDisabled) return;
+                  const nextStart = e.currentTarget.selectionStart ?? e.target.value.length;
+                  const nextEnd = e.currentTarget.selectionEnd ?? nextStart;
+                  setCaretRange({ start: nextStart, end: nextEnd });
                   onTextChange(e.target.value);
                 }}
                 onKeyDown={onKeyDown}
                 style={{
                   color: theme.terminal.foreground,
-                  caretColor: input === '' ? 'transparent' : theme.terminal.cursor,
+                  caretColor: useCustomCursorOverlay ? 'transparent' : theme.terminal.cursor,
                   fontSize: 'var(--terminal-font-size, 12px)',
                   lineHeight: 'var(--terminal-line-height, 1.4)',
                 }}
@@ -483,38 +556,95 @@ export const StreamCommandInputBar: React.FC<StreamCommandInputBarProps> = ({
                 autoFocus={!isInputDisabled}
                 spellCheck={false}
               />
-              {/* Dedicated hardware-accelerated terminal cursor indicator when input is empty and focused */}
-              {input === '' &&
-                !isInputDisabled &&
-                isInputFocused &&
-                !isSubshellPasswordPrompt &&
-                (loginPromptStage === 'idle' ||
-                  loginPromptStage === 'need_setup_input' ||
-                  loginPromptStage === 'need_user' ||
-                  loginPromptStage === 'need_totp') && (
-                  <span
-                    className={`absolute left-0 pointer-events-none select-none z-10 ${
-                      appearance.cursorBlink ? 'terminal-cursor-blink' : ''
-                    } ${
-                      appearance.cursorStyle === 'underline'
-                        ? 'bottom-[2px] h-[2px]'
-                        : 'top-[2px]'
-                    }`}
-                    style={{
-                      backgroundColor: theme.terminal.cursor,
-                      width:
-                        appearance.cursorStyle === 'bar'
-                          ? '2px'
-                          : `${Math.max(7, Math.round(appearance.terminalFontSize * 0.6))}px`,
-                      height:
-                        appearance.cursorStyle === 'underline'
-                          ? '2px'
-                          : `${Math.max(13, Math.round(appearance.terminalFontSize * 1.25))}px`,
-                      opacity: appearance.cursorStyle === 'block' ? 0.8 : 1,
-                    }}
-                    aria-hidden="true"
-                  />
-                )}
+              {/* Mirrored custom terminal cursor overlay supporting block / underline / bar across empty and non-empty text */}
+              {useCustomCursorOverlay && (
+                <div
+                  aria-hidden="true"
+                  className="absolute inset-0 pointer-events-none select-none font-mono whitespace-pre-wrap break-all overflow-hidden z-20"
+                  style={{
+                    fontSize: 'var(--terminal-font-size, 12px)',
+                    lineHeight: 'var(--terminal-line-height, 1.4)',
+                  }}
+                >
+                  <div
+                    style={
+                      textareaScrollTop
+                        ? { transform: `translateY(-${textareaScrollTop}px)` }
+                        : undefined
+                    }
+                  >
+                    <span className="invisible">{input.slice(0, clampedCaretStart)}</span>
+                    {appearance.cursorStyle === 'block' ? (
+                      isCaretAtLineEnd ? (
+                        <span className="relative inline">
+                          <span
+                            className="inline-block invisible"
+                            style={{ width: cursorCellWidth }}
+                          >
+                            {'\u00A0'}
+                          </span>
+                          <span
+                            key={`block-end-${clampedCaretStart}-${input.length}`}
+                            data-testid="terminal-custom-cursor"
+                            data-cursor-style="block"
+                            className={`absolute inset-0 ${cursorBlinkClass}`}
+                            style={{
+                              backgroundColor: theme.terminal.cursor,
+                              opacity: 0.8,
+                            }}
+                          />
+                        </span>
+                      ) : (
+                        <span
+                          key={`block-char-${clampedCaretStart}-${input.length}`}
+                          data-testid="terminal-custom-cursor"
+                          data-cursor-style="block"
+                          className={`relative inline ${cursorBlinkClass}`}
+                          style={{
+                            backgroundColor: theme.terminal.cursor,
+                            color: theme.terminal.background,
+                          }}
+                        >
+                          {charAtCaret}
+                        </span>
+                      )
+                    ) : appearance.cursorStyle === 'underline' ? (
+                      <span className="relative inline">
+                        {isCaretAtLineEnd ? (
+                          <span
+                            className="inline-block invisible"
+                            style={{ width: cursorCellWidth }}
+                          >
+                            {'\u00A0'}
+                          </span>
+                        ) : (
+                          <span className="invisible">{charAtCaret}</span>
+                        )}
+                        <span
+                          key={`underline-${clampedCaretStart}-${input.length}`}
+                          data-testid="terminal-custom-cursor"
+                          data-cursor-style="underline"
+                          className={`absolute left-0 right-0 bottom-0 h-[2px] ${cursorBlinkClass}`}
+                          style={{ backgroundColor: theme.terminal.cursor }}
+                        />
+                      </span>
+                    ) : (
+                      <span className="relative inline">
+                        <span className="invisible">
+                          {isCaretAtLineEnd ? '\u200B' : charAtCaret}
+                        </span>
+                        <span
+                          key={`bar-${clampedCaretStart}-${input.length}`}
+                          data-testid="terminal-custom-cursor"
+                          data-cursor-style="bar"
+                          className={`absolute left-0 top-0 bottom-0 w-[2px] ${cursorBlinkClass}`}
+                          style={{ backgroundColor: theme.terminal.cursor }}
+                        />
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
             </>
           )}
         </div>

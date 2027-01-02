@@ -108,7 +108,25 @@ export function renderInlineMarkdown(text: string, keyPrefix = 'in', depth = 0):
 function isTableSeparatorLine(line: string): boolean {
   const t = line.trim();
   if (!t.includes('|') || !t.includes('-')) return false;
-  return /^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(t);
+  return /^(?:\|\s*:?-{2,}:?\s*\||\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?)$/.test(t);
+}
+
+function matchCodeFenceOpen(trimmedLine: string): { char: '`' | '~'; len: number; lang: string } | null {
+  const m = trimmedLine.match(/^(`{3,}|~{3,})(.*)$/);
+  if (!m) return null;
+  const ch = m[1][0] as '`' | '~';
+  const lang = m[2].trim();
+  // CommonMark: backtick info strings cannot contain backticks
+  if (ch === '`' && lang.includes('`')) return null;
+  return { char: ch, len: m[1].length, lang };
+}
+
+function isMatchingCodeFenceClose(trimmedLine: string, fence: { char: '`' | '~'; len: number }): boolean {
+  if (!trimmedLine.startsWith(fence.char.repeat(fence.len))) return false;
+  for (let idx = 0; idx < trimmedLine.length; idx++) {
+    if (trimmedLine[idx] !== fence.char) return false;
+  }
+  return true;
 }
 
 function splitTableRowCells(line: string): string[] {
@@ -172,16 +190,17 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
       continue;
     }
 
-    // 2. Fenced Code Blocks (```lang ... ```)
-    if (trimmed.startsWith('```')) {
-      const lang = trimmed.slice(3).trim();
+    // 2. Fenced Code Blocks (```lang ... ``` or ~~~lang ... ~~~)
+    const openFence = matchCodeFenceOpen(trimmed);
+    if (openFence) {
+      const lang = openFence.lang;
       i++;
       const codeLines: string[] = [];
-      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+      while (i < lines.length && !isMatchingCodeFenceClose(lines[i].trim(), openFence)) {
         codeLines.push(lines[i]);
         i++;
       }
-      if (i < lines.length && lines[i].trim().startsWith('```')) {
+      if (i < lines.length && isMatchingCodeFenceClose(lines[i].trim(), openFence)) {
         i++; // Skip closing fence
       }
       const codeBody = codeLines.join('\n');
@@ -279,7 +298,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
       while (
         i < lines.length &&
         lines[i].trim().includes('|') &&
-        !lines[i].trim().startsWith('```')
+        !matchCodeFenceOpen(lines[i].trim())
       ) {
         const rawCells = splitTableRowCells(lines[i]);
         const normalizedRow = Array.from({ length: colCount }, (_, cIdx) => rawCells[cIdx] ?? '');
@@ -418,7 +437,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
           }
           break;
         }
-        if (curTrim.startsWith('```') || /^#{1,6}\s+.+/.test(curTrim) || isHorizontalRule(curTrim)) {
+        if (matchCodeFenceOpen(curTrim) || /^#{1,6}\s+.+/.test(curTrim) || isHorizontalRule(curTrim)) {
           break;
         }
         const u = curLine.match(/^(\s*)[-*+]\s+(.*)$/);
@@ -489,7 +508,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
       const pt = pl.trim();
       if (
         !pt ||
-        pt.startsWith('```') ||
+        Boolean(matchCodeFenceOpen(pt)) ||
         /^#{1,6}\s+.+/.test(pt) ||
         pt.startsWith('>') ||
         isHorizontalRule(pt) ||

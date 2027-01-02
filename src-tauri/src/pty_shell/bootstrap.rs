@@ -54,7 +54,7 @@ pub(super) fn build_powershell_bootstrap_encoded(nonce: &str) -> String {
 /// Caches static per-shell metadata (`hostname`, `id -un`, OS, kernel) once at boot so every
 /// command completion spawns only one `base64` call for `$PWD`.
 pub(super) fn build_posix_hook_script(nonce: &str, load_profile: bool, load_bashrc: bool, include_zsh: bool) -> String {
-    build_posix_hook_script_opts(nonce, load_profile, load_bashrc, true, include_zsh, include_zsh)
+    build_posix_hook_script_opts(nonce, load_profile, load_bashrc, true, include_zsh, include_zsh, false)
 }
 
 fn build_posix_hook_script_opts(
@@ -64,6 +64,7 @@ fn build_posix_hook_script_opts(
     include_bash: bool,
     include_zsh: bool,
     preserve_bash_pc: bool,
+    clean_ahb_history: bool,
 ) -> String {
     let mut rc = String::new();
     rc.push_str(&format!("rm -f /tmp/.ait_r_{}\n", nonce));
@@ -101,12 +102,16 @@ else [ "$PS1" ]&&_ap=$PS1&&PS1=;_at=$_ap;case $_ap in *'"'*|*'\');;*) eval "_at=
             r#"[ "$PS1" ]&&_ap=$PS1&&PS1=;_at=$_ap;[ $_ax = 1 ]&&eval '_at=${_ap@P}' 2>/dev/null;[ $_ak = sh ]&&case $_ap in *'"'*|*'\');;*) eval "_at=\"$_ap\"" 2>/dev/null;;esac"#
         }
     };
+    let ahb_hist_clean = if clean_ahb_history {
+        "\n_ahc=0;while [ $_ahc -lt 12 ];do _ahc=$((_ahc+1));_ahl=$(history 1 2>/dev/null);case $_ahl in *_ahb*|*'stty -echo 2>/dev/null'*) _ahn=${_ahl#\"${_ahl%%[! ]*}\"};_ahn=${_ahn%% *};case $_ahn in ''|*[!0-9]*) break;;esac;history -d \"$_ahn\" 2>/dev/null||break;;*) break;;esac;done;unset _ahc _ahl _ahn"
+    } else {
+        ""
+    };
     let shell_init = match (include_bash, include_zsh) {
         (true, true) => format!(
             r#"if [ "${{BASH_VERSION:-}}" ];then
 _ak=bash
-HISTCONTROL=${{HISTCONTROL:+$HISTCONTROL:}}ignorespace
-_ahc=0;while [ $_ahc -lt 12 ];do _ahc=$((_ahc+1));_ahl=$(history 1 2>/dev/null);case $_ahl in *_ahb*|*'stty -echo 2>/dev/null'*) _ahn=${{_ahl#"${{_ahl%%[! ]*}}"}};_ahn=${{_ahn%% *}};case $_ahn in ''|*[!0-9]*) break;;esac;history -d "$_ahn" 2>/dev/null||break;;*) break;;esac;done;unset _ahc _ahl _ahn
+HISTCONTROL=${{HISTCONTROL:+$HISTCONTROL:}}ignorespace{ahb_clean}
 {bpc_save}unset PROMPT_COMMAND;PS1=;PS2=;PROMPT_COMMAND=__ait_emit_d
 case $BASH_VERSION in
 [5-9].*|[1-9]?.*|4.[4-9].*) _ax=1;shopt -s promptvars;PS0='\n__AITM_{n}_C_${{__ait_c_next}}__\n';;
@@ -121,6 +126,7 @@ eval 'preexec_functions=(__ait_c ${{preexec_functions:#__ait_c}});precmd_functio
 else
 PS1=;PS2=;__ait_emit_d
 fi"#,
+            ahb_clean = ahb_hist_clean,
             bpc_save = bash_pc_save,
             n = nonce
         ),
@@ -191,7 +197,7 @@ pub(super) fn build_posix_bootstrap_line(nonce: &str, cols: u16, rows: u16) -> S
 /// buffers (e.g. BusyBox `ash` editline ~1024-byte cap) never truncate the injected line mid-quote.
 /// If `base64` is absent, `eval ""` finishes cleanly as a no-op and returns to the primary prompt.
 pub(super) fn build_posix_bootstrap_chunks(nonce: &str, cols: u16, rows: u16) -> Vec<String> {
-    let script = build_posix_hook_script(nonce, false, false, true);
+    let script = build_posix_hook_script_opts(nonce, false, false, true, true, true, true);
     let b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
     let mut lines = Vec::new();
     for (i, chunk) in b64.as_bytes().chunks(500).enumerate() {
@@ -243,7 +249,7 @@ pub(super) fn build_nested_zsh_loader_cmd_opts(
     zsh_bin: Option<&str>,
     is_login: bool,
 ) -> String {
-    let hook_body = build_posix_hook_script_opts(nonce, false, false, false, true, false);
+    let hook_body = build_posix_hook_script_opts(nonce, false, false, false, true, false, false);
     let zsh_script = format!(
         "rm -rf /tmp/.ait_z_{n} 2>/dev/null\n\
 unset ZDOTDIR\n\
@@ -329,7 +335,7 @@ pub(super) fn build_exec_env_shell_loader_cmd(
     rows: u16,
     is_login: bool,
 ) -> String {
-    let hook_body = build_posix_hook_script_opts(nonce, false, false, true, true, false);
+    let hook_body = build_posix_hook_script_opts(nonce, false, false, true, true, false, false);
     let fl = if is_login { "-l -i" } else { "-i" };
     let bprof = if is_login {
         "[ -r /etc/profile ]&&. /etc/profile 2>/dev/null;for _p in .bash_profile .bash_login .profile;do [ -r ~/$_p ]&&{ . ~/$_p 2>/dev/null;break;};done;"

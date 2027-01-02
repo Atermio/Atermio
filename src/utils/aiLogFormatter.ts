@@ -1,4 +1,5 @@
 import type { AiSuggestion, ExecutionReview } from '../types';
+import { parseStructuredCommandOutput } from './structuredOutput';
 
 /**
  * Formats an optional Markdown pipe table from structured AI review headers/rows.
@@ -162,9 +163,206 @@ export function formatAiPlanLog(
 }
 
 const LOG_ENTRY_AI_RE = /^(?:\[[^\]]+\]\s*)?\[(AI PROMPT|AI PLAN|AI REVIEW)\](.*)$/i;
-const LOG_ENTRY_CMD_RE = /^\[(\d{1,2}:\d{2}:\d{2}(?:\s*[AP]M)?)\]\s+(.*)$/;
+const LOG_ENTRY_CMD_RE =
+  /^\[((?:上午|下午|凌晨|中午|晚上)?\s*\d{1,2}:\d{2}:\d{2}(?:\s*[AP]M)?)\]\s+(.*)$/i;
 const STRUCTURED_LABEL_RE =
   /^(Goal|Executed Command|Summary|Details Table|Diagnostic Analysis|Recommendation|Suggested Next Command|Suggested Command|Risk Reason|Explanation|Tool Steps|KB References|Knowledge Base):(.*)$/;
+
+const LOG_ASCII_BOX_BORDER_RE = /^\+(?:-+\+)+$/;
+const LOG_UNICODE_BOX_BORDER_RE = /^[┌├└](?:─+[┬┼┴])*─+[┐┤┘]$/;
+const LOG_PSQL_SEP_RE = /^-+(?:\+-+)+$/;
+const LOG_UNICODE_PSQL_SEP_RE = /^─+(?:┼─+)+$/;
+
+function splitLogBoxRow(line: string): string[] | null {
+  const trimmed = line.trim();
+  const delim =
+    trimmed.startsWith('|') && trimmed.endsWith('|')
+      ? '|'
+      : trimmed.startsWith('│') && trimmed.endsWith('│')
+      ? '│'
+      : null;
+  if (!delim) return null;
+  return trimmed
+    .slice(1, -1)
+    .split(delim)
+    .map((c) => c.trim());
+}
+
+/** Strips a leading shell or SQL REPL prompt from a logged command header line. */
+function stripCommandPromptPrefix(commandLine: string): string {
+  const t = (commandLine || '').trim();
+  const stripped = t
+    .replace(/^\[(?:MCP|Copilot)\]\s+/i, '')
+    .replace(/^(?:(?:mysql|mariadb|sqlite|postgres|psql|duckdb|clickhouse)[^>]*>|SQL>|PS[^>]*>|\[[^\]]+\][#$]|[#$])\s+/i, '')
+    .trim();
+  return stripped || t;
+}
+
+/** Returns true when a shell command chains multiple commands (`&&`, `||`, `;`, newline) outside quotes. */
+function isCompoundShellCommand(command: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < command.length) {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === '\n' || ch === ';') {
+      return true;
+    } else if ((ch === '&' && command[i + 1] === '&') || (ch === '|' && command[i + 1] === '|')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Formats a terminal command output block into mixed Markdown segments by converting
+ * embedded ASCII/Unicode box tables (MySQL, MariaDB, SQLite, ClickHouse) and PostgreSQL/DuckDB
+ * pipe tables into GFM Markdown tables, while preserving non-table lines inside fenced `text` blocks.
+ */
+function formatTerminalOutputSegmentsToMarkdown(output: string, commandLine?: string): string {
+  const lines = output.split('\n');
+  const segments: string[] = [];
+  let rawBuf: string[] = [];
+  let convertedAnyTable = false;
+
+  const flushRaw = () => {
+    while (rawBuf.length > 0 && !rawBuf[0].trim()) rawBuf.shift();
+    while (rawBuf.length > 0 && !rawBuf[rawBuf.length - 1].trim()) rawBuf.pop();
+    if (rawBuf.length > 0) {
+      const text = rawBuf.join('\n');
+      const safeFence = text.includes('```') ? '~~~~' : '```';
+      segments.push(`${safeFence}text\n${text}\n${safeFence}`);
+    }
+    rawBuf = [];
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+
+    // 1. ASCII (+---+) or Unicode (┌─┬─┐) box table (MySQL / MariaDB / SQLite / ClickHouse)
+    if (
+      i + 3 < lines.length &&
+      (LOG_ASCII_BOX_BORDER_RE.test(trimmed) || LOG_UNICODE_BOX_BORDER_RE.test(trimmed))
+    ) {
+      const headers = splitLogBoxRow(lines[i + 1]);
+      const mid = lines[i + 2].trim();
+      if (
+        headers &&
+        headers.length > 0 &&
+        headers.every((h) => Boolean(h)) &&
+        (LOG_ASCII_BOX_BORDER_RE.test(mid) || LOG_UNICODE_BOX_BORDER_RE.test(mid))
+      ) {
+        const colCount = headers.length;
+        const rows: string[][] = [];
+        let j = i + 3;
+        let closed = false;
+        while (j < lines.length) {
+          const t = lines[j].trim();
+          if (LOG_ASCII_BOX_BORDER_RE.test(t) || LOG_UNICODE_BOX_BORDER_RE.test(t)) {
+            closed = true;
+            j++;
+            break;
+          }
+          const cells = splitLogBoxRow(lines[j]);
+          if (!cells || cells.length !== colCount) break;
+          rows.push(cells);
+          j++;
+        }
+        if (rows.length > 0 && (closed || j === lines.length || !lines[j].trim())) {
+          flushRaw();
+          segments.push(formatMarkdownTable(headers, rows));
+          convertedAnyTable = true;
+          i = j;
+          continue;
+        }
+      }
+    }
+
+    // 2. PostgreSQL `psql` / DuckDB pipe table (`col1 | col2` over `---+---`)
+    if (i + 2 < lines.length) {
+      const sep = lines[i + 1].trim();
+      const isAsciiSep = LOG_PSQL_SEP_RE.test(sep);
+      const isUnicodeSep = !isAsciiSep && LOG_UNICODE_PSQL_SEP_RE.test(sep);
+      if (isAsciiSep || isUnicodeSep) {
+        const delim = isUnicodeSep ? '│' : '|';
+        const headerLine = lines[i];
+        if (headerLine.includes(delim)) {
+          const headers = headerLine.split(delim).map((h) => h.trim());
+          if (headers.length >= 2 && headers.every((h) => Boolean(h))) {
+            const colCount = headers.length;
+            const rows: string[][] = [];
+            let j = i + 2;
+            while (j < lines.length) {
+              const raw = lines[j];
+              const t = raw.trim();
+              if (!t || /^\(\d+\s+rows?\)$/i.test(t)) break;
+              if (!raw.includes(delim)) break;
+              const parts = raw.split(delim).map((c) => c.trim());
+              if (parts.length !== colCount) break;
+              const isContinuation =
+                rows.length > 0 &&
+                parts.slice(0, colCount - 1).every((c) => c === '') &&
+                parts[colCount - 1] !== '';
+              if (isContinuation) {
+                const prev = rows[rows.length - 1];
+                const prevLast = (prev[colCount - 1] || '').replace(/\s*\+$/, '').trim();
+                prev[colCount - 1] = prevLast
+                  ? `${prevLast}; ${parts[colCount - 1]}`
+                  : parts[colCount - 1];
+              } else {
+                rows.push(parts);
+              }
+              j++;
+            }
+            if (rows.length > 0) {
+              flushRaw();
+              segments.push(formatMarkdownTable(headers, rows));
+              convertedAnyTable = true;
+              i = j;
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    rawBuf.push(lines[i]);
+    i++;
+  }
+
+  flushRaw();
+
+  // 3. Fallback: convert single-command structured CLI tables (`df -h`, `free -h`, `docker ps`, `kubectl`, etc.)
+  // Guard against compound commands (`&&`, `;`) or mixed multi-section outputs so audit lines are never dropped.
+  if (!convertedAnyTable && commandLine) {
+    const cleanCmd = stripCommandPromptPrefix(commandLine);
+    if (!isCompoundShellCommand(cleanCmd)) {
+      const structured = parseStructuredCommandOutput(cleanCmd, output);
+      if (structured && structured.headers.length > 0 && structured.rows.length > 0) {
+        const nonEmptyLines = lines.filter((l) => l.trim().length > 0);
+        const mostlyCovered =
+          structured.kind === 'ip_addr' || nonEmptyLines.length <= structured.rows.length * 2 + 4;
+        if (mostlyCovered) {
+          return formatMarkdownTable(
+            structured.headers,
+            structured.rows.map((r) => r.cells.map((c) => (c === '—' ? '' : c)))
+          );
+        }
+      }
+    }
+  }
+
+  return segments.join('\n\n');
+}
 
 function stripLogAnsi(text: string): string {
   return text
@@ -307,16 +505,15 @@ export function formatSessionLogForMarkdown(rawLog: string): string {
       const header = `#### \`[${sec.timestamp}]\` \`${sec.commandLine.replace(/`/g, '\\`')}\``;
       const outBody = sec.lines.join('\n').trimEnd();
       if (outBody.trim()) {
-        const safeFence = outBody.includes('```') ? '~~~~' : '```';
-        mdParts.push(`${header}\n\n${safeFence}text\n${outBody}\n${safeFence}`);
+        const renderedBody = formatTerminalOutputSegmentsToMarkdown(outBody, sec.commandLine);
+        mdParts.push(`${header}\n\n${renderedBody}`);
       } else {
         mdParts.push(header);
       }
     } else {
       const text = sec.lines.join('\n').trim();
       if (text) {
-        const safeFence = text.includes('```') ? '~~~~' : '```';
-        mdParts.push(`${safeFence}text\n${text}\n${safeFence}`);
+        mdParts.push(formatTerminalOutputSegmentsToMarkdown(text));
       }
     }
   }
